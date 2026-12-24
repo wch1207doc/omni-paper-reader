@@ -1,0 +1,36 @@
+﻿英文术语,中文译法,翻译策略,领域,备注
+Anti-Money Laundering,反洗钱,首次附英文,金融科技,简称 AML
+AML,,保留英文,金融科技,反洗钱缩写
+Know Your Customer,了解你的客户,首次附英文,金融科技,客户尽职调查制度简称 KYC
+KYC,,保留英文,金融科技,客户身份核验缩写
+Financial Fraud Detection,金融欺诈检测,强制译名,金融科技,风控核心任务
+Transaction Monitoring,交易监控,强制译名,金融科技,实时或离线异常交易识别
+Watch-list Filtering,黑名单筛查,强制译名,金融科技,合规与制裁名单过滤
+Suspicious Activity Report,可疑交易报告,首次附英文,金融科技,简称 SAR
+Illicit Funds,非法资金,强制译名,金融科技,洗钱与金融犯罪涉案资金
+Cross-border Payment,跨境支付,强制译名,金融科技,跨司法辖区资金流转
+Cryptoasset,加密资产,强制译名,金融科技,区块链与数字货币资产
+False Positive,误报,强制译名,金融科技,风控中将正常交易误判为欺诈
+False Negative,漏报,强制译名,金融科技,风控中未能检出的真实欺诈
+Credit Scoring,信用评分,强制译名,金融科技,信贷违约风险评估
+Risk Assessment,风险评估,强制译名,金融科技,金融机构风控建模
+Regulatory Compliance,监管合规,强制译名,金融科技,满足金融监管法规要求
+Financial Institution,金融机构,强制译名,金融科技,银行、证券、支付机构等
+Liquidity,流动性,强制译名,金融科技,资产快速变现能力
+Volatility,波动率,强制译名,金融科技,资产价格波动程度
+Portfolio,投资组合,强制译名,金融科技,多资产配置集合
+Arbitrage,套利,强制译名,金融科技,利用价差获取无风险收益
+Hedging,对冲,强制译名,金融科技,降低市场风险敞口的操作
+Derivative,金融衍生品,强制译名,金融科技,期货、期权、互换等合约
+Clearing,清算,强制译名,金融科技,交易轧差与债权债务确认
+Settlement,结算,强制译名,金融科技,资金与资产最终交割
+Systemic Risk,系统性风险,强制译名,金融科技,影响整个金融体系的风险
+Default Risk,违约风险,强制译名,金融科技,借款人无法履约的风险
+Algorithmic Trading,算法交易,强制译名,金融科技,程序化自动执行交易
+High-Frequency Trading,高频交易,首次附英文,金融科技,简称 HFT
+Order Book,订单簿,强制译名,金融科技,买卖挂单深度记录
+Market Microstructure,市场微观结构,强制译名,金融科技,交易机制与价格形成研究
+Asset Pricing,资产定价,强制译名,金融科技,金融资产公允价值建模
+Factor Model,因子模型,强制译名,金融科技,量化多因子收益解释框架
+Sharpe Ratio,夏普比率,强制译名,金融科技,风险调整后收益指标
+Value at Risk,在险价值,首次附英文,金融科技,简称 VaR

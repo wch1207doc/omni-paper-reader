@@ -1,0 +1,43 @@
+﻿英文术语,中文译法,翻译策略,领域,备注
+Differential Privacy,差分隐私,首次附英文,密码学与隐私,简称 DP
+Adaptive Differential Privacy,自适应差分隐私,强制译名,密码学与隐私,按信誉或轮次动态调噪
+DP-SGD,,保留英文,密码学与隐私,差分隐私随机梯度下降
+DP-FedAvg,,保留英文,密码学与隐私,差分隐私联邦平均算法
+Privacy Budget,隐私预算,强制译名,密码学与隐私,通常以 ε 表示
+Moments Accountant,矩会计,强制译名,密码学与隐私,紧致追踪累积隐私损失的方法
+Rényi Differential Privacy,雷尼差分隐私,首次附英文,密码学与隐私,简称 RDP
+Gaussian Mechanism,高斯机制,强制译名,密码学与隐私,满足 (ε, δ)-DP 的加噪机制
+Laplace Mechanism,拉普拉斯机制,强制译名,密码学与隐私,满足 ε-DP 的加噪机制
+Gradient Clipping,梯度裁剪,强制译名,密码学与隐私,限制单样本敏感度的关键步骤
+Sensitivity,敏感度,强制译名,密码学与隐私,相邻数据集查询结果最大变化量
+Noise Multiplier,噪声乘子,强制译名,密码学与隐私,控制加噪强度的参数 σ
+Privacy-Utility Trade-off,隐私-效用权衡,强制译名,密码学与隐私,隐私保护强度与模型精度平衡
+Homomorphic Encryption,同态加密,首次附英文,密码学与隐私,支持密文直接计算，简称 HE
+Partially Homomorphic Encryption,部分同态加密,强制译名,密码学与隐私,仅支持加法或乘法同态
+Fully Homomorphic Encryption,全同态加密,首次附英文,密码学与隐私,简称 FHE
+Secure Multi-Party Computation,安全多方计算,首次附英文,密码学与隐私,简称 MPC 或 SMPC
+MPC,,保留英文,密码学与隐私,安全多方计算缩写
+Secure Aggregation,安全聚合,强制译名,密码学与隐私,联邦学习中隐藏单客户端梯度
+Secret Sharing,秘密共享,强制译名,密码学与隐私,如 Shamir 秘密共享方案
+Zero-Knowledge Proof,零知识证明,首次附英文,密码学与隐私,简称 ZKP
+zk-SNARK,,保留英文,密码学与隐私,简洁非交互式零知识证明
+Oblivious Transfer,不经意传输,首次附英文,密码学与隐私,简称 OT
+Garbled Circuit,混淆电路,强制译名,密码学与隐私,两方安全计算基础协议
+Trusted Execution Environment,可信执行环境,首次附英文,密码学与隐私,如 Intel SGX，简称 TEE
+Symmetric Encryption,对称加密,强制译名,密码学与隐私,加解密使用同一密钥
+Asymmetric Encryption,非对称加密,强制译名,密码学与隐私,公钥加密私钥解密
+Public-Key Cryptography,公钥密码学,强制译名,密码学与隐私,现代密码学核心分支
+Digital Signature,数字签名,强制译名,密码学与隐私,保证完整性与不可否认性
+Hash Function,哈希函数,强制译名,密码学与隐私,单向抗碰撞摘要函数
+Collision Resistance,抗碰撞性,强制译名,密码学与隐私,哈希函数安全性质
+Lattice-Based Cryptography,基于格的密码学,强制译名,密码学与隐私,主流抗量子密码路线
+Post-Quantum Cryptography,后量子密码学,首次附英文,密码学与隐私,简称 PQC
+Key Exchange,密钥交换,强制译名,密码学与隐私,如 Diffie-Hellman 协议
+Ciphertext,密文,强制译名,密码学与隐私,加密后的数据
+Plaintext,明文,强制译名,密码学与隐私,未加密的原始数据
+Adversary,攻击者,强制译名,密码学与隐私,安全模型中的敌手
+Model Inversion Attack,模型反演攻击,强制译名,密码学与隐私,从模型重构训练样本
+Membership Inference Attack,成员推理攻击,强制译名,密码学与隐私,判断某样本是否在训练集中
+Data Leakage,数据泄露,强制译名,密码学与隐私,隐私信息外泄风险
+TabLeak,,保留英文,密码学与隐私,针对表格数据联邦学习的泄露攻击
+Opacus,,保留英文,密码学与隐私,PyTorch 官方差分隐私训练库

@@ -1,0 +1,48 @@
+﻿英文术语,中文译法,翻译策略,领域,备注
+Federated Learning,联邦学习,强制译名,通用 CS,分布式隐私保护训练范式
+FedAvg,,保留英文,通用 CS,经典联邦平均算法简称
+Non-IID,非独立同分布,首次附英文,通用 CS,联邦学习高频数据分布假设
+IID,独立同分布,首次附英文,通用 CS,统计与机器学习基础假设
+Multi-Layer Perceptron,多层感知机,首次附英文,通用 CS,简称 MLP
+MLP,,保留英文,通用 CS,多层感知机缩写
+Transformer,,保留英文,NLP & LLM,主流神经网络架构
+Attention Mechanism,注意力机制,强制译名,NLP & LLM,深度学习核心机制
+Self-Attention,自注意力,强制译名,NLP & LLM,Transformer 核心组件
+Multi-Head Attention,多头注意力,强制译名,NLP & LLM,并行注意力计算模块
+Embedding,词嵌入,强制译名,NLP & LLM,向量表示层
+Token,,保留英文,NLP & LLM,大模型基本词元单位
+Fine-tuning,微调,强制译名,NLP & LLM,预训练模型下游适配
+Zero-shot,零样本,首次附英文,NLP & LLM,无需标注样例的推理方式
+Few-shot,少样本,首次附英文,NLP & LLM,少量样例提示或训练
+Ablation Study,消融实验,强制译名,通用 CS,验证各模块贡献的标准实验
+Baseline,基线模型,强制译名,通用 CS,用于对比的基准方法
+Benchmark,基准测试,强制译名,通用 CS,标准化评测集或任务
+Ground Truth,真值,强制译名,通用 CS,真实标签或标准答案
+Overfitting,过拟合,强制译名,通用 CS,训练集表现好但泛化差
+Underfitting,欠拟合,强制译名,通用 CS,模型表达能力不足
+Generalization,泛化能力,强制译名,通用 CS,在未见数据上的表现
+Convergence,收敛,强制译名,通用 CS,优化过程趋于稳定
+Gradient Descent,梯度下降,强制译名,通用 CS,基础一阶优化算法
+Stochastic Gradient Descent,随机梯度下降,首次附英文,通用 CS,简称 SGD
+SGD,,保留英文,通用 CS,随机梯度下降缩写
+Loss Function,损失函数,强制译名,通用 CS,优化目标函数
+Hyperparameter,超参数,强制译名,通用 CS,训练前人为设定的参数
+Batch Size,批大小,强制译名,通用 CS,单次迭代样本数
+Epoch,训练轮次,强制译名,通用 CS,完整遍历训练集一次
+Communication Round,通信轮次,强制译名,通用 CS,联邦学习聚合轮次
+Backpropagation,反向传播,强制译名,通用 CS,神经网络梯度计算方法
+Residual Connection,残差连接,强制译名,通用 CS,缓解梯度消失的跳跃连接
+Layer Normalization,层归一化,强制译名,NLP & LLM,稳定深层网络训练
+Batch Normalization,批归一化,强制译名,CV,卷积网络常用归一化层
+Backbone,主干网络,强制译名,CV,特征提取核心网络
+Robustness,鲁棒性,强制译名,通用 CS,抗噪声或抗攻击能力
+Scalability,可扩展性,强制译名,Systems,系统随规模增长的适应能力
+Throughput,吞吐量,强制译名,Systems,单位时间处理能力
+Latency,延迟,强制译名,Systems,端到端响应时间
+AUROC,,保留英文,通用 CS,ROC 曲线下面积指标
+F1-score,F1 分数,强制译名,通用 CS,精确率与召回率调和平均
+Precision,精确率,强制译名,通用 CS,预测正例中真实正例比例
+Recall,召回率,强制译名,通用 CS,真实正例中被正确检出比例
+Class Imbalance,类别不平衡,强制译名,通用 CS,正负样本比例悬殊问题
+SMOTE,,保留英文,通用 CS,合成少数类过采样技术
+Tabular Data,表格数据,强制译名,通用 CS,结构化行列数据

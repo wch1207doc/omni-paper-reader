@@ -1,0 +1,527 @@
+"""
+backend/translator.py — PDFMathTranslate (pdf2zh) + DeepSeek 翻译流水线
+
+教学说明：
+本模块把「本地 PDF 文献翻译」拆成 5 个清晰的工程步骤，并针对计算机论文的两个常见痛点做了专门修复：
+  1. 图表内文字乱码修复：
+     向 pdf2zh 传入 `--skip-subset-fonts`，避免字体子集化破坏 matplotlib / LaTeX 矢量图的内嵌字体索引。
+  2. 跳过参考文献（References）不翻译：
+     - 翻译前用 PyMuPDF 扫描整篇 PDF，精准定位 References 标题所在的页码和纵坐标 y，
+       同时检测后面是否还有 Appendix（附录）——如果有附录，只跳过 References，附录照常翻译！
+     - 纯参考文献页：直接通过 `-p` 参数排除，既不花 DeepSeek Token，又 100% 保持原样；
+     - 半页正文 + 半页参考文献的混合页（如 Conclusions 下方紧接 References）：
+       翻译完后用 PyMuPDF 把 References 标题以下的区域从原 PDF 原样裁剪回填，做到零误翻。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import fitz  # PyMuPDF
+from openai import OpenAI
+
+from database import (
+    OUTPUT_DIR,
+    GlossaryTermModel,
+    SessionLocal,
+    TranslationTaskModel,
+    load_settings,
+)
+from glossary_engine import (
+    build_glossary_prompt_block,
+    extract_paper_terms,
+    match_terms_in_text,
+)
+from paper_analyzer import calc_deepseek_cost_rmb, generate_paper_analysis
+
+# 匹配独立的「参考文献」标题行（如 "References" / "8 References" / "REFERENCES"）
+_REF_HEADING_RE = re.compile(
+    r"^\s*(?:\d+\.?\s*)?(?:references|bibliography)\s*$", re.IGNORECASE
+)
+
+# 匹配参考文献之后的「附录」标题行（如 "Appendix" / "A Supplementary Proofs" / "A.1 ..."）
+_APPENDIX_HEADING_RE = re.compile(
+    r"^\s*(?:appendix\b|[A-Z]\s+[A-Z][a-zA-Z\s\-]{3,}|[A-Z]\.\d+\s+)", re.IGNORECASE
+)
+
+
+def test_deepseek_connection(api_key: str, base_url: str, model: str) -> Tuple[bool, str, int]:
+    """真实测试 DeepSeek API 连通性，返回 (是否成功, 提示消息, 延迟毫秒)。"""
+    if not api_key.strip():
+        return False, "请先填写 DeepSeek API Key", 0
+
+    start = time.perf_counter()
+    try:
+        client = OpenAI(api_key=api_key.strip(), base_url=base_url.strip(), timeout=15.0)
+        client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": "Reply with OK."}],
+            max_tokens=5,
+        )
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        return True, f"DeepSeek API 连接成功（模型：{model}，延迟 {latency_ms}ms）", latency_ms
+    except Exception as exc:
+        return False, f"连接失败：{exc}", 0
+
+
+def _update_task(task_id: str, **fields: Any) -> None:
+    """线程安全地更新某条任务在数据库中的状态与进度。"""
+    with SessionLocal() as db:
+        task = db.get(TranslationTaskModel, task_id)
+        if not task:
+            return
+        for key, value in fields.items():
+            setattr(task, key, value)
+        db.commit()
+
+
+def _inspect_pdf(pdf_path: str) -> Tuple[int, str, str]:
+    """用 PyMuPDF 提取总页数、前两页文本（供术语抽取）和全文采样（供统计命中术语数）。"""
+    doc = fitz.open(pdf_path)
+    try:
+        total_pages = len(doc)
+        first_pages = "\n".join(doc[i].get_text("text") for i in range(min(2, total_pages)))
+        sample_text = "\n".join(doc[i].get_text("text") for i in range(min(6, total_pages)))
+        return total_pages, first_pages, sample_text
+    finally:
+        doc.close()
+
+
+def _detect_reference_regions(pdf_path: str) -> Tuple[List[int], Dict[int, float]]:
+    """
+    自动检测论文中「References / Bibliography」所在的页面范围。
+
+    返回值：
+    - pure_ref_pages: 纯参考文献页的 1-based 页码列表（可直接跳过不翻译）
+    - partial_ref_y:  混合页（上半页是结论/致谢，下半页是 References）的 {1-based页码: References起始y坐标}
+    """
+    pure_ref_pages: List[int] = []
+    partial_ref_y: Dict[int, float] = {}
+
+    doc = fitz.open(pdf_path)
+    try:
+        total = len(doc)
+        if total < 2:
+            return pure_ref_pages, partial_ref_y
+
+        ref_start_page: Optional[int] = None
+        ref_start_y: float = 0.0
+        appendix_start_page: Optional[int] = None
+
+        # 从论文后半段（第 2 页起）查找 References 标题，避免误命中目录页
+        for idx in range(1, total):
+            page = doc[idx]
+            page_height = page.rect.height
+            blocks = page.get_text("dict").get("blocks", [])
+
+            for blk in blocks:
+                if blk.get("type") != 0:
+                    continue
+                # 把同一纵坐标（y 相差 <= 3pt）的多个片段拼成一整行，兼容 LaTeX 把 "A" 和 "ADDITIONAL PROOFS" 拆开的情况
+                merged_lines: List[Tuple[str, float]] = []
+                for line in blk.get("lines", []):
+                    line_str = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+                    if not line_str:
+                        continue
+                    y0 = line["bbox"][1]
+                    if merged_lines and abs(merged_lines[-1][1] - y0) <= 3.0:
+                        merged_lines[-1] = (f"{merged_lines[-1][0]} {line_str}", merged_lines[-1][1])
+                    else:
+                        merged_lines.append((line_str, y0))
+
+                for text, y0 in merged_lines:
+                    # 忽略页眉页脚区域（最顶部/最底部 6%）
+                    if y0 < page_height * 0.06 or y0 > page_height * 0.94:
+                        continue
+
+                    if ref_start_page is None and _REF_HEADING_RE.match(text):
+                        ref_start_page = idx + 1  # 转为 1-based 页码
+                        ref_start_y = max(0.0, y0 - 4.0)
+                        break
+
+                    # 如果已经进入 References 且翻到后续页，检测是否出现了 Appendix 附录
+                    if (
+                        ref_start_page is not None
+                        and (idx + 1) > ref_start_page
+                        and y0 < page_height * 0.30
+                        and _APPENDIX_HEADING_RE.match(text)
+                    ):
+                        appendix_start_page = idx + 1
+                        break
+                if appendix_start_page is not None:
+                    break
+            if appendix_start_page is not None:
+                break
+
+        if ref_start_page is None:
+            return pure_ref_pages, partial_ref_y
+
+        ref_end_page = (appendix_start_page - 1) if appendix_start_page else total
+
+        # 判断 References 起始页是「纯参考文献页」还是「混合页」
+        start_page_height = doc[ref_start_page - 1].rect.height
+        if ref_start_y < start_page_height * 0.16:
+            pure_ref_pages.append(ref_start_page)
+        else:
+            partial_ref_y[ref_start_page] = ref_start_y
+
+        # References 起始页之后到附录之前的所有整页都是纯参考文献页
+        for p in range(ref_start_page + 1, ref_end_page + 1):
+            pure_ref_pages.append(p)
+
+        return pure_ref_pages, partial_ref_y
+    finally:
+        doc.close()
+
+
+def _format_page_ranges(pages: List[int]) -> str:
+    """把页码列表 [1,2,3,5,6] 压缩成 pdf2zh `-p` 参数格式 '1-3,5-6'。"""
+    if not pages:
+        return ""
+    pages = sorted(set(pages))
+    ranges: List[str] = []
+    start = prev = pages[0]
+    for p in pages[1:]:
+        if p == prev + 1:
+            prev = p
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = p
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ",".join(ranges)
+
+
+def _restore_partial_reference_regions(
+    orig_pdf_path: str, translated_pdf_path: Path, partial_ref_y: Dict[int, float]
+) -> None:
+    """
+    对「上半页是正文、下半页是 References」的混合页，
+    用 PyMuPDF 将 References 起始纵坐标以下的区域从原 PDF 原样覆盖回来，
+    这样结论部分保留精美中文翻译，参考文献部分 100% 保持英文原样。
+    """
+    if not partial_ref_y or not translated_pdf_path.exists():
+        return
+
+    orig_doc = fitz.open(orig_pdf_path)
+    trans_doc = fitz.open(str(translated_pdf_path))
+    tmp_path = translated_pdf_path.with_suffix(".patched.pdf")
+    try:
+        is_dual = len(trans_doc) == len(orig_doc) * 2
+        for page_num, start_y in partial_ref_y.items():
+            orig_idx = page_num - 1
+            if orig_idx >= len(orig_doc):
+                continue
+
+            # dual 版是「原文页、译文页」交替排列，译文页索引为 orig_idx * 2 + 1
+            target_idx = (orig_idx * 2 + 1) if is_dual else orig_idx
+            if target_idx >= len(trans_doc):
+                continue
+
+            page = trans_doc[target_idx]
+            rect = page.rect
+            # 留出底部 4% 给页码，仅还原 References 区域
+            ref_rect = fitz.Rect(0, start_y, rect.width, rect.height)
+            # 先用白色矩形盖掉该区域原有的译文，再从原 PDF 精准裁剪贴回原文
+            page.draw_rect(ref_rect, color=None, fill=(1, 1, 1))
+            page.show_pdf_page(ref_rect, orig_doc, orig_idx, clip=ref_rect)
+
+        trans_doc.save(str(tmp_path), deflate=True)
+    finally:
+        orig_doc.close()
+        trans_doc.close()
+
+    if tmp_path.exists():
+        tmp_path.replace(translated_pdf_path)
+
+
+def _create_prompt_file(glossary_block: str, skip_references: bool) -> Path:
+    """生成 PDFMathTranslate 支持的自定义 Prompt 模板文件。"""
+    ref_rule = (
+        "4. 如果待翻译文本属于参考文献条目（References / 论文引用列表，如 `[1] Author...`），"
+        "请原样返回英文文本，绝对不要翻译人名、期刊名和文献标题。"
+        if skip_references
+        else ""
+    )
+    prompt_content = f"""你是一位精通计算机科学（Computer Science）学术写作的顶级中英翻译专家。
+请将下面的英文学术论文段落准确、流畅地翻译为简体中文（${{lang_out}}）。
+
+翻译要求：
+1. 保持学术论文的严谨、自然与地道表达，不要直译腔。
+2. 严禁修改、删除或翻译任何占位符标记（如 {{v0}}、{{v1}} 等公式/代码块占位符），必须原样保留。
+3. 只输出最终中文译文，不要输出任何解释、前缀或引号。
+{ref_rule}
+
+{glossary_block}
+
+原文（${{lang_in}}）：
+${{text}}
+"""
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        suffix="_scholarflow_prompt.txt",
+        delete=False,
+    )
+    tmp.write(prompt_content)
+    tmp.close()
+    return Path(tmp.name)
+
+
+def run_analysis_for_task(task_id: str) -> None:
+    """
+    为指定任务生成（或重新生成）论文结构化精读解析与 CCF 2026 等级评定。
+    既可以在翻译完成时自动调用，也可以由用户在「论文解析」视图手动点按钮触发。
+    """
+    import json as _json
+
+    with SessionLocal() as db:
+        task = db.get(TranslationTaskModel, task_id)
+        if not task:
+            return
+        input_path = task.input_path
+        settings = load_settings(db)
+
+    api_key = (settings.get("deepseekApiKey") or "").strip()
+    base_url = (settings.get("deepseekBaseUrl") or "https://api.deepseek.com").strip()
+    model = (settings.get("deepseekModel") or "deepseek-chat").strip()
+
+    if not api_key or not Path(input_path).exists():
+        _update_task(task_id, analysis_status="failed")
+        return
+
+    _update_task(task_id, analysis_status="generating")
+    try:
+        result = generate_paper_analysis(
+            pdf_path=input_path,
+            task_id=task_id,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+        )
+        usage = result.get("usage") or {}
+        _update_task(
+            task_id,
+            analysis_status="completed",
+            analysis_cost_rmb=float(usage.get("costRmb", 0.0)),
+            analysis_input_tokens=int(usage.get("inputTokens", 0)),
+            analysis_output_tokens=int(usage.get("outputTokens", 0)),
+            analysis_json=_json.dumps(result, ensure_ascii=False),
+        )
+    except Exception as exc:
+        _update_task(
+            task_id,
+            analysis_status="failed",
+            analysis_json=_json.dumps({"error": str(exc)}, ensure_ascii=False),
+        )
+
+
+def run_translation_pipeline(task_id: str) -> None:
+    """后台执行单篇 PDF 的完整翻译流水线。"""
+    started_at = time.perf_counter()
+
+    with SessionLocal() as db:
+        task = db.get(TranslationTaskModel, task_id)
+        if not task:
+            return
+        input_path = task.input_path
+        domain = task.domain
+        settings = load_settings(db)
+        glossary_rows = db.query(GlossaryTermModel).all()
+        glossary = [row.to_dict() for row in glossary_rows]
+
+    api_key = (settings.get("deepseekApiKey") or "").strip()
+    base_url = (settings.get("deepseekBaseUrl") or "https://api.deepseek.com").strip()
+    model = (settings.get("deepseekModel") or "deepseek-chat").strip()
+    concurrency = int(settings.get("concurrency") or 8)
+    skip_references = bool(settings.get("skipReferences", True))
+
+    if not api_key:
+        _update_task(
+            task_id,
+            status="failed",
+            stage="缺少 DeepSeek API Key",
+            error_message="请先在「引擎设置」中填入 DeepSeek API Key 后再试。",
+        )
+        return
+
+    if not Path(input_path).exists():
+        _update_task(
+            task_id,
+            status="failed",
+            stage="找不到源文件",
+            error_message=f"本地 PDF 文件不存在：{input_path}",
+        )
+        return
+
+    prompt_file: Optional[Path] = None
+    try:
+        # ---------------- 阶段 1：读取 PDF 元信息与参考文献范围 ----------------
+        _update_task(task_id, status="translating", progress=10, stage="版面分析与参考文献检测中...")
+        total_pages, first_pages_text, sample_text = _inspect_pdf(input_path)
+
+        pure_ref_pages: List[int] = []
+        partial_ref_y: Dict[int, float] = {}
+        if skip_references:
+            pure_ref_pages, partial_ref_y = _detect_reference_regions(input_path)
+
+        pages_to_translate = [p for p in range(1, total_pages + 1) if p not in pure_ref_pages]
+        # 按实际待翻译页的字符数估算输入/输出 Token（含系统 Prompt 与词库开销），比按页拍脑袋更贴近真实账单
+        doc_for_len = fitz.open(input_path)
+        try:
+            trans_chars = sum(len(doc_for_len[p - 1].get_text("text")) for p in pages_to_translate)
+        finally:
+            doc_for_len.close()
+        est_in_tokens = int(trans_chars / 3.8) + len(pages_to_translate) * 450
+        est_out_tokens = int(trans_chars / 3.5)
+        est_translate_rmb = max(0.01, calc_deepseek_cost_rmb(model, est_in_tokens, est_out_tokens))
+        est_cost = f"约 ¥{est_translate_rmb:.2f}"
+        _update_task(
+            task_id,
+            pages=total_pages,
+            cost_estimate=est_cost,
+            translate_cost_rmb=round(est_translate_rmb, 4),
+        )
+
+        # ---------------- 阶段 2：摘要自动抽取本文专有名词 ----------------
+        if settings.get("autoExtractTerms", True):
+            _update_task(task_id, progress=25, stage="DeepSeek 正在扫描摘要抽取术语...")
+            auto_terms = extract_paper_terms(
+                first_pages_text=first_pages_text,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                domain=domain,
+            )
+            if auto_terms:
+                with SessionLocal() as db:
+                    existing_en = {
+                        r.en.lower() for r in db.query(GlossaryTermModel.en).all()
+                    }
+                    for item in auto_terms:
+                        if item["en"].lower() not in existing_en:
+                            new_row = GlossaryTermModel(
+                                id=f"auto-{uuid.uuid4().hex[:8]}",
+                                en=item["en"],
+                                zh=item["zh"],
+                                strategy=item["strategy"],
+                                domain=item["domain"],
+                                source="auto_paper",
+                                note=item["note"],
+                            )
+                            db.add(new_row)
+                            glossary.append(new_row.to_dict())
+                            existing_en.add(item["en"].lower())
+                    db.commit()
+
+        matched = match_terms_in_text(sample_text, glossary)
+        prioritized_glossary = matched + [
+            g for g in glossary if g not in matched and g.get("domain") in (domain, "通用 CS")
+        ]
+        glossary_block = build_glossary_prompt_block(prioritized_glossary, max_items=40)
+        prompt_file = _create_prompt_file(glossary_block, skip_references=skip_references)
+
+        skip_note = f"（已自动跳过 {len(pure_ref_pages)} 页纯参考文献）" if pure_ref_pages else ""
+        _update_task(
+            task_id,
+            progress=40,
+            matched_terms=len(matched),
+            stage=f"PDFMathTranslate + DeepSeek ({concurrency}路并发) 翻译中{skip_note}...",
+        )
+
+        # ---------------- 阶段 3：调用 PDFMathTranslate (pdf2zh) ----------------
+        task_output_dir = OUTPUT_DIR / task_id
+        task_output_dir.mkdir(parents=True, exist_ok=True)
+
+        pdf2zh_bin = Path(sys.executable).parent / "pdf2zh"
+        cmd = [
+            str(pdf2zh_bin),
+            input_path,
+            "-li",
+            "en",
+            "-lo",
+            "zh",
+            "-s",
+            "deepseek",
+            "-t",
+            str(concurrency),
+            "-o",
+            str(task_output_dir),
+            "--prompt",
+            str(prompt_file),
+            # 关键修复：跳过字体子集化，彻底解决论文矢量图表内文字变乱码/方块的问题
+            "--skip-subset-fonts",
+        ]
+
+        # 如果检测到纯参考文献页，通过 -p 参数只翻译正文页（未指定页 pdf2zh 会自动原样保留）
+        if pure_ref_pages and pages_to_translate:
+            cmd.extend(["-p", _format_page_ranges(pages_to_translate)])
+
+        env = os.environ.copy()
+        env["DEEPSEEK_API_KEY"] = api_key
+        env["DEEPSEEK_MODEL"] = model
+        env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "未知错误")[-600:]
+            raise RuntimeError(f"PDFMathTranslate 执行失败：{err_tail}")
+
+        # ---------------- 阶段 4：定位输出文件 & 还原混合页参考文献区域 ----------------
+        stem = Path(input_path).stem
+        dual_pdf = task_output_dir / f"{stem}-dual.pdf"
+        mono_pdf = task_output_dir / f"{stem}-mono.pdf"
+
+        if not dual_pdf.exists():
+            matches = list(task_output_dir.glob("*-dual.pdf"))
+            dual_pdf = matches[0] if matches else dual_pdf
+        if not mono_pdf.exists():
+            matches = list(task_output_dir.glob("*-mono.pdf"))
+            mono_pdf = matches[0] if matches else mono_pdf
+
+        if skip_references and partial_ref_y:
+            _update_task(task_id, progress=92, stage="正在还原参考文献原文区域...")
+            if mono_pdf.exists():
+                _restore_partial_reference_regions(input_path, mono_pdf, partial_ref_y)
+            if dual_pdf.exists():
+                _restore_partial_reference_regions(input_path, dual_pdf, partial_ref_y)
+
+        elapsed = f"{time.perf_counter() - started_at:.1f}s"
+        _update_task(
+            task_id,
+            status="completed",
+            progress=100,
+            stage="翻译完成，已生成原版排版 PDF",
+            output_dual_path=str(dual_pdf) if dual_pdf.exists() else None,
+            output_mono_path=str(mono_pdf) if mono_pdf.exists() else None,
+            duration=elapsed,
+        )
+
+        # 如果用户在设置中开启了「翻译时自动生成论文解析」，顺带生成 CCF 2026 评级与精读报告
+        if settings.get("autoGenerateAnalysis", True):
+            run_analysis_for_task(task_id)
+
+    except Exception as exc:
+        _update_task(
+            task_id,
+            status="failed",
+            stage="翻译失败",
+            error_message=str(exc),
+        )
+    finally:
+        if prompt_file and prompt_file.exists():
+            prompt_file.unlink(missing_ok=True)
