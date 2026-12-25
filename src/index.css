@@ -2,6 +2,177 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * Google Chrome 风格动态主题配色系统（8 套浅色/深色双态配色）
+ * 教学说明：
+ * 利用 CSS 变量存储 RGB 三通道数值（不带 rgb() 包裹），配合 tailwind.config.js 中的
+ * `rgb(var(--theme-600) / <alpha-value>)`，即可在保留 Tailwind 全部透明度语法（如 /15 /20）
+ * 的同时，只改 <html> 上的 data-color-theme 属性就一键换肤整个桌面应用！
+ */
+:root,
+:root[data-color-theme='chrome_blue'] {
+  --theme-50: 239 246 255;
+  --theme-100: 219 234 254;
+  --theme-200: 191 219 254;
+  --theme-300: 147 197 253;
+  --theme-400: 96 165 250;
+  --theme-500: 59 130 246;
+  --theme-600: 37 99 235;
+  --theme-700: 29 78 216;
+  --theme-800: 30 64 175;
+  --theme-900: 30 58 138;
+  --app-canvas: #f3f6fb;
+  --app-sidebar: rgba(238, 244, 253, 0.78);
+}
+.dark,
+.dark[data-color-theme='chrome_blue'] {
+  --app-canvas: #16181f;
+  --app-sidebar: rgba(24, 27, 36, 0.82);
+}
+
+/* 2. 薄荷青绿 (Chrome Mint / Seafoam) */
+:root[data-color-theme='chrome_mint'] {
+  --theme-50: 240 253 250;
+  --theme-100: 204 251 241;
+  --theme-200: 153 246 228;
+  --theme-300: 94 234 212;
+  --theme-400: 45 212 191;
+  --theme-500: 20 184 166;
+  --theme-600: 13 148 136;
+  --theme-700: 15 118 110;
+  --theme-800: 17 94 89;
+  --theme-900: 19 78 74;
+  --app-canvas: #eef7f6;
+  --app-sidebar: rgba(226, 245, 242, 0.78);
+}
+.dark[data-color-theme='chrome_mint'] {
+  --app-canvas: #111c1b;
+  --app-sidebar: rgba(18, 31, 30, 0.84);
+}
+
+/* 3. 薰衣草紫 (Chrome Lavender) */
+:root[data-color-theme='chrome_lavender'] {
+  --theme-50: 245 243 255;
+  --theme-100: 237 233 254;
+  --theme-200: 221 214 254;
+  --theme-300: 196 181 253;
+  --theme-400: 167 139 250;
+  --theme-500: 139 92 246;
+  --theme-600: 124 58 237;
+  --theme-700: 109 40 217;
+  --theme-800: 91 33 182;
+  --theme-900: 76 29 149;
+  --app-canvas: #f4f1fb;
+  --app-sidebar: rgba(237, 231, 251, 0.78);
+}
+.dark[data-color-theme='chrome_lavender'] {
+  --app-canvas: #181523;
+  --app-sidebar: rgba(28, 24, 42, 0.84);
+}
+
+/* 4. 樱花玫瑰 (Chrome Rose / Pink) */
+:root[data-color-theme='chrome_rose'] {
+  --theme-50: 255 241 242;
+  --theme-100: 255 228 230;
+  --theme-200: 254 205 211;
+  --theme-300: 253 164 175;
+  --theme-400: 251 113 133;
+  --theme-500: 244 63 94;
+  --theme-600: 225 29 72;
+  --theme-700: 190 18 60;
+  --theme-800: 159 18 57;
+  --theme-900: 136 19 55;
+  --app-canvas: #fbf2f4;
+  --app-sidebar: rgba(252, 234, 239, 0.78);
+}
+.dark[data-color-theme='chrome_rose'] {
+  --app-canvas: #201519;
+  --app-sidebar: rgba(38, 24, 29, 0.84);
+}
+
+/* 5. 暖阳杏黄 (Chrome Citrine / Amber) */
+:root[data-color-theme='chrome_amber'] {
+  --theme-50: 255 251 235;
+  --theme-100: 254 243 199;
+  --theme-200: 253 230 138;
+  --theme-300: 252 211 77;
+  --theme-400: 251 191 36;
+  --theme-500: 245 158 11;
+  --theme-600: 217 119 6;
+  --theme-700: 180 83 9;
+  --theme-800: 146 64 14;
+  --theme-900: 120 53 15;
+  --app-canvas: #faf5eb;
+  --app-sidebar: rgba(250, 240, 220, 0.8);
+}
+.dark[data-color-theme='chrome_amber'] {
+  --app-canvas: #1f1a12;
+  --app-sidebar: rgba(36, 30, 20, 0.84);
+}
+
+/* 6. 森系鼠尾草绿 (Chrome Sage Green) */
+:root[data-color-theme='chrome_sage'] {
+  --theme-50: 240 253 244;
+  --theme-100: 220 252 231;
+  --theme-200: 187 247 208;
+  --theme-300: 134 239 172;
+  --theme-400: 74 222 128;
+  --theme-500: 34 197 94;
+  --theme-600: 22 163 74;
+  --theme-700: 21 128 61;
+  --theme-800: 22 101 52;
+  --theme-900: 20 83 45;
+  --app-canvas: #eff6f1;
+  --app-sidebar: rgba(228, 244, 232, 0.78);
+}
+.dark[data-color-theme='chrome_sage'] {
+  --app-canvas: #121c15;
+  --app-sidebar: rgba(20, 32, 24, 0.84);
+}
+
+/* 7. 午夜靛蓝 (Chrome Midnight Indigo) */
+:root[data-color-theme='chrome_indigo'] {
+  --theme-50: 238 242 255;
+  --theme-100: 224 231 255;
+  --theme-200: 199 210 254;
+  --theme-300: 165 180 252;
+  --theme-400: 129 140 248;
+  --theme-500: 99 102 241;
+  --theme-600: 79 70 229;
+  --theme-700: 67 56 202;
+  --theme-800: 55 48 163;
+  --theme-900: 49 46 129;
+  --app-canvas: #eff1fb;
+  --app-sidebar: rgba(230, 234, 252, 0.8);
+}
+.dark[data-color-theme='chrome_indigo'] {
+  --app-canvas: #131626;
+  --app-sidebar: rgba(21, 26, 46, 0.84);
+}
+
+/* 8. 极简石墨灰 (Chrome Monochrome Graphite) */
+:root[data-color-theme='chrome_graphite'] {
+  --theme-50: 244 244 245;
+  --theme-100: 228 228 231;
+  --theme-200: 212 212 216;
+  --theme-300: 161 161 170;
+  --theme-400: 161 161 170;
+  --theme-500: 113 113 122;
+  --theme-600: 63 63 70;
+  --theme-700: 39 39 42;
+  --theme-800: 24 24 27;
+  --theme-900: 9 9 11;
+  --app-canvas: #f4f4f5;
+  --app-sidebar: rgba(238, 238, 240, 0.8);
+}
+.dark[data-color-theme='chrome_graphite'] {
+  --theme-400: 212 212 216;
+  --theme-500: 161 161 170;
+  --theme-600: 82 82 91;
+  --app-canvas: #141416;
+  --app-sidebar: rgba(24, 24, 27, 0.85);
+}
+
 @layer base {
   html,
   body,
@@ -11,8 +182,17 @@
   }
 
   body {
-    @apply bg-[#f5f5f7] text-zinc-900 dark:bg-[#18181b] dark:text-zinc-100;
+    background-color: var(--app-canvas);
+    @apply text-zinc-900 dark:text-zinc-100;
   }
+}
+
+.app-canvas {
+  background-color: var(--app-canvas);
+}
+
+.app-sidebar {
+  background-color: var(--app-sidebar);
 }
 
 .app-drag {
@@ -43,22 +223,22 @@
 }
 
 .term-highlight {
-  border-bottom: 1.5px dashed #2563eb;
+  border-bottom: 1.5px dashed rgb(var(--theme-600));
   border-radius: 2px;
   cursor: pointer;
   transition: background-color 0.15s ease;
 }
 
 .dark .term-highlight {
-  border-bottom-color: #60a5fa;
+  border-bottom-color: rgb(var(--theme-400));
 }
 
 .term-highlight:hover,
 .term-highlight-active {
-  background-color: rgba(37, 99, 235, 0.14);
+  background-color: rgb(var(--theme-600) / 0.14);
 }
 
 .dark .term-highlight:hover,
 .dark .term-highlight-active {
-  background-color: rgba(96, 165, 250, 0.22);
+  background-color: rgb(var(--theme-400) / 0.22);
 }

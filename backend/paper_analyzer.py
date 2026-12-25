@@ -325,14 +325,45 @@ def calc_deepseek_cost_rmb(
     cache_hit_tokens: int = 0,
 ) -> float:
     """
-    按 DeepSeek 官方公开阶梯单价（人民币 / 百万 Token）折算本次调用花费：
-    - deepseek-chat:     缓存未命中输入 ¥2/M、缓存命中输入 ¥0.2/M、输出 ¥8/M
-    - deepseek-reasoner: 缓存未命中输入 ¥4/M、缓存命中输入 ¥1.0/M、输出 ¥16/M
+    按各大模型公开阶梯单价（人民币 / 百万 Token）估算本次调用花费，兼容 DeepSeek / 通义千问 / 豆包 / 智谱 / Kimi / OpenAI：
+    - deepseek-chat:     输入 ¥2/M（命中缓存 ¥0.2/M）、输出 ¥8/M
+    - deepseek-reasoner: 输入 ¥4/M（命中缓存 ¥1.0/M）、输出 ¥16/M
+    - qwen-turbo / mt:   输入 ¥0.3/M、输出 ¥0.6/M
+    - qwen-plus:         输入 ¥0.8/M、输出 ¥2.0/M
+    - qwen-max:          输入 ¥2.4/M、输出 ¥9.6/M
+    - doubao-lite/flash: 输入 ¥0.3/M、输出 ¥0.6/M
+    - doubao-pro/seed:   输入 ¥0.8/M、输出 ¥2.0/M
+    - glm-4-flash:       免费（¥0）
+    - glm-4-plus/air:    输入 ¥1.0/M、输出 ¥3.0/M
+    - moonshot / kimi:   输入 ¥4.0/M、输出 ¥12.0/M
+    - gpt-4o-mini:       输入 ¥1.1/M、输出 ¥4.4/M
+    - gpt-4o / gpt-4.1:  输入 ¥18.0/M、输出 ¥72.0/M
     """
-    is_reasoner = "reasoner" in (model or "").lower()
-    in_miss_rate = 4.0 if is_reasoner else 2.0
-    in_hit_rate = 1.0 if is_reasoner else 0.2
-    out_rate = 16.0 if is_reasoner else 8.0
+    m = (model or "").lower()
+    if "glm-4-flash" in m:
+        return 0.0
+    if "reasoner" in m:
+        in_miss_rate, in_hit_rate, out_rate = 4.0, 1.0, 16.0
+    elif "qwen-turbo" in m or "qwen-mt-turbo" in m:
+        in_miss_rate, in_hit_rate, out_rate = 0.3, 0.15, 0.6
+    elif "qwen-max" in m:
+        in_miss_rate, in_hit_rate, out_rate = 2.4, 1.2, 9.6
+    elif "qwen" in m:
+        in_miss_rate, in_hit_rate, out_rate = 0.8, 0.4, 2.0
+    elif "doubao" in m and ("lite" in m or "flash" in m):
+        in_miss_rate, in_hit_rate, out_rate = 0.3, 0.15, 0.6
+    elif "doubao" in m or m.startswith("ep-"):
+        in_miss_rate, in_hit_rate, out_rate = 0.8, 0.4, 2.0
+    elif "glm" in m:
+        in_miss_rate, in_hit_rate, out_rate = 1.0, 0.5, 3.0
+    elif "moonshot" in m or "kimi" in m:
+        in_miss_rate, in_hit_rate, out_rate = 4.0, 1.0, 12.0
+    elif "gpt-4o-mini" in m or "gpt-4.1-mini" in m:
+        in_miss_rate, in_hit_rate, out_rate = 1.1, 0.55, 4.4
+    elif "gpt-4" in m:
+        in_miss_rate, in_hit_rate, out_rate = 18.0, 9.0, 72.0
+    else:
+        in_miss_rate, in_hit_rate, out_rate = 2.0, 0.2, 8.0
 
     hit = max(0, min(cache_hit_tokens, input_tokens))
     miss = max(0, input_tokens - hit)
@@ -346,6 +377,7 @@ def generate_paper_analysis(
     api_key: str,
     base_url: str,
     model: str,
+    output_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """
     执行完整的论文深度解析 + CCF 2026 权威等级评定，并把 Markdown 报告保存到任务输出目录。
@@ -358,7 +390,7 @@ def generate_paper_analysis(
 
 请严格只返回一个合法的 JSON 对象（不要任何 Markdown 代码块以外的解释文字），字段如下：
 {{
-  "title": "论文英文原标题（附简短中文副标题）",
+  "title": "论文的纯中文翻译标题（准确翻译自原文标题，不要在前面附带英文）",
   "titleEn": "纯英文原标题（用于学术库检索）",
   "authors": "主要作者与所属机构（简洁概括）",
   "year": "发表或挂网年份，如 2026",
@@ -481,8 +513,8 @@ def generate_paper_analysis(
     markdown_text = render_analysis_markdown(parsed)
     parsed["markdown"] = markdown_text
 
-    # 同步把 Markdown 精读报告落盘到 outputs/<task_id>/analysis.md，方便用户随时导出
-    task_out_dir = OUTPUT_DIR / task_id
+    # 同步把 Markdown 精读报告落盘到任务的输出目录（后续会自动归入中文名文件夹）
+    task_out_dir = output_dir if output_dir is not None else (OUTPUT_DIR / task_id)
     task_out_dir.mkdir(parents=True, exist_ok=True)
     md_path = task_out_dir / "analysis.md"
     md_path.write_text(markdown_text, encoding="utf-8")

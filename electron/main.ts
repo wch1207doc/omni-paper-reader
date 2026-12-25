@@ -8,7 +8,7 @@
  * 两者通过 ipcMain.handle / ipcRenderer.invoke 异步通信（类似前后端发请求）。
  */
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
@@ -79,7 +79,7 @@ function createWindow() {
     height: 860,
     minWidth: 1040,
     minHeight: 680,
-    title: '文献翻译助手',
+    title: '全能文献阅读工具',
     // hiddenInset 隐藏默认灰色标题栏，但保留左上角 macOS 红黄绿交通灯按钮，让 UI 融为一体
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 16, y: 17 },
@@ -210,6 +210,121 @@ ipcMain.handle('shell:revealPath', async (_event, targetPath: string) => {
     return true;
   }
   return false;
+});
+
+// IPC 接口 4.5：调用 macOS 系统默认或用户指定的关联应用（如预览 / WPS / Adobe Acrobat）直接打开文件
+ipcMain.handle(
+  'shell:openPath',
+  async (_event, targetPath: string, appPath?: string | null) => {
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      return { ok: false, error: '本地文件不存在或已被移动' };
+    }
+    // 如果用户指定了某个具体应用（例如 WPS Office / Adobe Acrobat / 预览），用 macOS `open -a` 精准打开
+    if (appPath && appPath.trim()) {
+      return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        execFile('open', ['-a', appPath.trim(), targetPath], (err) => {
+          if (err) {
+            resolve({ ok: false, error: err.message || '无法使用所选应用打开该文件' });
+          } else {
+            resolve({ ok: true });
+          }
+        });
+      });
+    }
+    const errMsg = await shell.openPath(targetPath);
+    if (errMsg) {
+      return { ok: false, error: errMsg };
+    }
+    return { ok: true };
+  }
+);
+
+// IPC 接口 4.6：自动扫描 macOS 本机已安装的常见 PDF 阅读器（预览、WPS、Adobe Acrobat、Zotero、浏览器等）
+ipcMain.handle('shell:listPdfApps', async () => {
+  const knownRules: { match: RegExp; label?: string; priority: number }[] = [
+    { match: /^Preview\.app$/i, label: '预览 (Preview)', priority: 1 },
+    { match: /wps/i, label: 'WPS Office', priority: 2 },
+    { match: /acrobat/i, priority: 3 },
+    { match: /pdf\s*expert/i, priority: 4 },
+    { match: /foxit/i, priority: 5 },
+    { match: /skim/i, priority: 6 },
+    { match: /pdfgear|updf|pdf\s*reader/i, priority: 7 },
+    { match: /zotero/i, label: 'Zotero', priority: 8 },
+    { match: /marginnote/i, priority: 9 },
+    { match: /google\s*chrome/i, label: 'Google Chrome', priority: 10 },
+    { match: /microsoft\s*edge/i, label: 'Microsoft Edge', priority: 11 },
+    { match: /^Safari\.app$/i, label: 'Safari', priority: 12 },
+  ];
+
+  const scanRoots = [
+    '/System/Applications',
+    '/Applications',
+    path.join(app.getPath('home'), 'Applications'),
+  ];
+
+  const found: { name: string; path: string; priority: number }[] = [];
+  const seenPaths = new Set<string>();
+
+  const inspectBundle = (appBundlePath: string) => {
+    const base = path.basename(appBundlePath);
+    if (!base.toLowerCase().endsWith('.app') || seenPaths.has(appBundlePath)) return;
+    const rule = knownRules.find((r) => r.match.test(base));
+    if (!rule) return;
+    seenPaths.add(appBundlePath);
+    found.push({
+      name: rule.label || base.replace(/\.app$/i, ''),
+      path: appBundlePath,
+      priority: rule.priority,
+    });
+  };
+
+  for (const root of scanRoots) {
+    if (!fs.existsSync(root)) continue;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      const fullPath = path.join(root, ent.name);
+      if (ent.name.toLowerCase().endsWith('.app')) {
+        inspectBundle(fullPath);
+      } else if (ent.isDirectory() && root === '/Applications') {
+        // 兼容像 `/Applications/Adobe Acrobat DC/Adobe Acrobat.app` 这样嵌套在子文件夹里的应用
+        try {
+          const subEntries = fs.readdirSync(fullPath, { withFileTypes: true });
+          for (const sub of subEntries) {
+            if (sub.name.toLowerCase().endsWith('.app')) {
+              inspectBundle(path.join(fullPath, sub.name));
+            }
+          }
+        } catch {
+          // 忽略无权限子目录
+        }
+      }
+    }
+  }
+
+  found.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
+  return found.map(({ name, path: appPath }) => ({ name, path: appPath }));
+});
+
+// IPC 接口 4.7：弹出原生应用选择器，允许用户手动指定任意 macOS `.app` 作为打开方式
+ipcMain.handle('dialog:pickApp', async () => {
+  if (!mainWindow) return null;
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: '选择用于打开 PDF 的应用程序',
+    defaultPath: '/Applications',
+    properties: ['openFile'],
+    filters: [{ name: 'macOS 应用程序', extensions: ['app'] }],
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const appPath = result.filePaths[0];
+  return {
+    name: path.basename(appPath).replace(/\.app$/i, ''),
+    path: appPath,
+  };
 });
 
 // IPC 接口 5：弹出 macOS 原生「另存为」对话框，让用户自选导出目录与文件名，拷贝译文 PDF 并在 Finder 中定位

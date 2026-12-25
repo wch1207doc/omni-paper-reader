@@ -19,9 +19,12 @@ const rootDir = path.resolve(__dirname, '..');
 
 const electronAppSrc = path.join(rootDir, 'node_modules', 'electron', 'dist', 'Electron.app');
 const outDir = path.join(rootDir, 'release', 'mac-arm64');
-const appDisplayName = '文献翻译助手';
+const appDisplayName = '全能文献阅读工具';
 const targetApp = path.join(outDir, `${appDisplayName}.app`);
-const legacyApp = path.join(outDir, 'ScholarFlow.app');
+const legacyApps = [
+  path.join(outDir, 'ScholarFlow.app'),
+  path.join(outDir, '文献翻译助手.app'),
+];
 const resourcesDir = path.join(targetApp, 'Contents', 'Resources');
 const appPayloadDir = path.join(resourcesDir, 'app');
 const plistPath = path.join(targetApp, 'Contents', 'Info.plist');
@@ -33,7 +36,9 @@ if (!fs.existsSync(electronAppSrc)) {
 
 console.log('1/5 清理旧的打包目录...');
 fs.rmSync(targetApp, { recursive: true, force: true });
-fs.rmSync(legacyApp, { recursive: true, force: true });
+for (const oldApp of legacyApps) {
+  fs.rmSync(oldApp, { recursive: true, force: true });
+}
 fs.mkdirSync(outDir, { recursive: true });
 
 console.log('2/5 复制 macOS Electron 应用框架...');

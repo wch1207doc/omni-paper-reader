@@ -44,6 +44,15 @@ const scholarflowApi = {
     ipcRenderer.invoke('dialog:exportMarkdown', content, defaultFileName),
   revealPath: (targetPath: string): Promise<boolean> =>
     ipcRenderer.invoke('shell:revealPath', targetPath),
+  openExternalPath: (
+    targetPath: string,
+    appPath?: string | null
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('shell:openPath', targetPath, appPath),
+  listPdfApps: (): Promise<{ name: string; path: string }[]> =>
+    ipcRenderer.invoke('shell:listPdfApps'),
+  pickExternalApp: (): Promise<{ name: string; path: string } | null> =>
+    ipcRenderer.invoke('dialog:pickApp'),
   getTheme: (): Promise<NativeThemeState> => ipcRenderer.invoke('theme:get'),
   setTheme: (source: 'system' | 'light' | 'dark'): Promise<NativeThemeState> =>
     ipcRenderer.invoke('theme:set', source),

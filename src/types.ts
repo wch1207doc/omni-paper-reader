@@ -6,10 +6,27 @@
  * 系统设置以及 Electron preload 注入的 window.scholarflow 接口）集中定义在一处，
  * 让组件之间传递 props 与对接后端 JSON 时获得完整的自动补全与编译期类型检查。
  */
-export type NavTab = 'workspace' | 'glossary' | 'tasks' | 'costs' | 'settings';
+export type NavTab =
+  | 'workspace'
+  | 'library'
+  | 'text_translate'
+  | 'glossary'
+  | 'tasks'
+  | 'costs'
+  | 'settings';
+export type TextTranslateDirection = 'auto' | 'en2zh' | 'zh2en';
 // 移除了用处不大的「仅原文」，改为「双语对照 / 仅译文 / 论文解析」三态核心工作视图
 export type ReaderMode = 'bilingual' | 'zh' | 'analysis';
 export type ThemeMode = 'system' | 'light' | 'dark';
+export type ColorThemeId =
+  | 'chrome_blue'
+  | 'chrome_mint'
+  | 'chrome_lavender'
+  | 'chrome_rose'
+  | 'chrome_amber'
+  | 'chrome_sage'
+  | 'chrome_indigo'
+  | 'chrome_graphite';
 export type TermStrategy = 'force' | 'keep_en' | 'first_en';
 export type GlossaryDomain = '通用 CS' | 'NLP & LLM' | 'CV' | 'Systems' | 'Security';
 
@@ -59,23 +76,80 @@ export interface PaperAnalysis {
   error?: string;
 }
 
+export interface TextCacheItem {
+  id: string;
+  title?: string;
+  sourceText: string;
+  translatedText: string;
+  direction: 'en2zh' | 'zh2en';
+  domain: string;
+  preserveCode: boolean;
+  protectedTokens: string[];
+  matchedTerms: GlossaryTerm[];
+  hitCount: number;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
+export interface CacheStats {
+  textCacheCount: number;
+  textCacheBytes: number;
+  pdfCacheCount: number;
+  pdfCacheBytes: number;
+  dbBytes?: number;
+  totalBytes: number;
+  retentionDays: number;
+  autoCleanPdfCache: boolean;
+  dataDir?: string;
+  dbPath?: string;
+  outputDir?: string;
+}
+
+export interface TextTranslationLog {
+  id: string;
+  sourcePreview: string;
+  direction: 'en2zh' | 'zh2en';
+  domain: string;
+  charCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  costRmb: number;
+  model: string;
+  createdAt: string;
+}
+
 export interface DailyCostStat {
   date: string;
   translateCostRmb: number;
   analysisCostRmb: number;
+  textTranslateCostRmb: number;
   totalCostRmb: number;
   paperCount: number;
+  textTranslateCount: number;
 }
 
 export interface CostSummary {
   totalCostRmb: number;
   translateCostRmb: number;
   analysisCostRmb: number;
+  textTranslateCostRmb: number;
   todayCostRmb: number;
   translatedCount: number;
   analyzedCount: number;
   analysisTokens: number;
+  textTranslateCount: number;
+  textTranslateTokens: number;
   dailyStats?: DailyCostStat[];
+  textLogs?: TextTranslationLog[];
+}
+
+export type FolderColor = 'blue' | 'purple' | 'emerald' | 'amber' | 'rose' | 'teal';
+
+export interface PaperFolder {
+  id: string;
+  name: string;
+  color: FolderColor;
+  createdAt: string;
 }
 
 export interface TranslationTask {
@@ -95,17 +169,44 @@ export interface TranslationTask {
   analysisCostRmb?: number;
   analysisInputTokens?: number;
   analysisOutputTokens?: number;
+  translateModel?: string;
+  analysisModel?: string;
   duration?: string | null;
   errorMessage?: string | null;
   analysisStatus?: 'none' | 'generating' | 'completed' | 'failed';
   analysis?: PaperAnalysis | null;
+  folderId?: string | null;
+  isStarred?: boolean;
+  keepForever?: boolean;
+  tags?: string[];
+  userNote?: string;
   createdAt: string;
 }
 
+export type LlmProviderId =
+  | 'deepseek'
+  | 'qwen'
+  | 'doubao'
+  | 'zhipu'
+  | 'kimi'
+  | 'openai'
+  | 'custom';
+
+export interface LlmProviderProfile {
+  name: string;
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
 export interface AppSettings {
+  /** 当前启用的大模型服务商（DeepSeek / 通义千问 / 豆包 / 智谱 / Kimi / OpenAI / 自定义） */
+  activeProvider: LlmProviderId;
+  /** 各服务商独立保存的 API Key、Base URL 与模型名称（切换互不覆盖） */
+  providerProfiles: Record<LlmProviderId, LlmProviderProfile>;
   deepseekApiKey: string;
   deepseekBaseUrl: string;
-  deepseekModel: 'deepseek-chat' | 'deepseek-reasoner';
+  deepseekModel: string;
   concurrency: number;
   outputDualPdf: boolean;
   outputMonoPdf: boolean;
@@ -115,6 +216,12 @@ export interface AppSettings {
   autoGenerateAnalysis: boolean;
   /** 全局界面基准字号（px）：14 紧凑 / 16 标准 / 18 舒适大号 / 20 超大 */
   uiFontSize: number;
+  /** Chrome 风格软件主题配色 */
+  colorTheme: ColorThemeId;
+  /** 本地翻译缓存保留天数（7 / 30 / 90 / 180，0 为永不自动删除） */
+  cacheRetentionDays: number;
+  /** 到期是否同时清理旧 PDF 译文文件（保留费用统计账单） */
+  autoCleanPdfCache: boolean;
   dbType: 'sqlite' | 'mysql';
   mysqlHost: string;
   mysqlPort: string;
@@ -167,6 +274,12 @@ declare global {
       exportPdfDialog: (sourcePath: string, defaultFileName: string) => Promise<ExportPdfResult>;
       exportMarkdownDialog: (content: string, defaultFileName: string) => Promise<ExportPdfResult>;
       revealPath: (targetPath: string) => Promise<boolean>;
+      openExternalPath: (
+        targetPath: string,
+        appPath?: string | null
+      ) => Promise<{ ok: boolean; error?: string }>;
+      listPdfApps: () => Promise<{ name: string; path: string }[]>;
+      pickExternalApp: () => Promise<{ name: string; path: string } | null>;
       getTheme: () => Promise<NativeThemeState>;
       setTheme: (source: ThemeMode) => Promise<NativeThemeState>;
       onThemeChanged: (callback: (state: NativeThemeState) => void) => () => void;

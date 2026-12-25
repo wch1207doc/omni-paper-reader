@@ -35,7 +35,7 @@ import {
 } from '../types';
 
 interface WorkspaceViewProps {
-  activePdf: ActivePdfDocument;
+  activePdf: ActivePdfDocument | null;
   activeTask?: TranslationTask;
   readerMode: ReaderMode;
   onChangeReaderMode: (mode: ReaderMode) => void;
@@ -162,8 +162,65 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     return '强制译名';
   };
 
+  // 未加载任何文献时的干净空工作台状态（默认不预加载旧文献或示例页）
+  if (!activePdf) {
+    return (
+      <div className="flex-1 min-w-0 h-full flex flex-col app-canvas transition-colors duration-200">
+        <header className="app-drag h-14 shrink-0 px-6 flex items-center justify-between bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
+          <div className="flex items-center gap-2">
+            <h1 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">文献翻译</h1>
+            <span className="text-xs text-zinc-400">拖入或选择本地 PDF 文献即可开始翻译</span>
+          </div>
+          <div className="app-no-drag flex items-center gap-2">
+            <select
+              value={selectedDomain}
+              onChange={(e) => onChangeDomain(e.target.value as GlossaryDomain)}
+              className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-700 dark:text-zinc-200"
+            >
+              <option value="NLP & LLM">词库：NLP & LLM</option>
+              <option value="通用 CS">词库：通用 CS</option>
+              <option value="CV">词库：计算机视觉</option>
+              <option value="Systems">词库：系统与架构</option>
+              <option value="Security">词库：安全与密码学</option>
+            </select>
+            <button
+              onClick={onImportPdf}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5" />
+              <span>选择本地 PDF</span>
+            </button>
+          </div>
+        </header>
+
+        <div className="flex-1 flex items-center justify-center p-8">
+          <div className="w-full max-w-lg rounded-3xl border-2 border-dashed border-zinc-300 dark:border-zinc-700 bg-white/85 dark:bg-zinc-900/80 p-10 text-center space-y-5 shadow-sm">
+            <div className="w-16 h-16 mx-auto rounded-2xl bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+              <FileText className="w-8 h-8" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                准备翻译一篇新文献
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-6">
+                直接把本地英文 PDF 拖进窗口，或点击下方按钮选择文件。翻译完成后会自动按中文标题归档文件夹、生成悬停简介与 CCF 2026 等级评定。
+              </p>
+            </div>
+            <button
+              onClick={onImportPdf}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium shadow-sm transition-colors"
+            >
+              <FolderOpen className="w-4 h-4" />
+              <span>选择本地 PDF 文献</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[#f5f5f7] dark:bg-[#18181b]">
+    <div className="flex-1 min-w-0 h-full flex flex-col app-canvas transition-colors duration-200">
       {/* Unified macOS Toolbar */}
       <header className="app-drag h-14 shrink-0 px-4 flex items-center justify-between gap-3 bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
         {/* Document Title */}
@@ -177,14 +234,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           <span className="hidden xl:inline-block text-[11px] px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400">
             {activePdf.isDemo ? '示例论文' : activePdf.sizeLabel}
           </span>
-          {!activePdf.isDemo && (
             <button
               onClick={onResetDemo}
-              className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
+              className="text-[11px] text-zinc-500 hover:text-blue-600 dark:hover:text-blue-400 hover:underline"
             >
-              返回示例
+              清空当前
             </button>
-          )}
         </div>
 
         {/* 醒目的三态视图切换栏：双语对照 / 仅译文 / 论文解析（已移除「仅原文」） */}

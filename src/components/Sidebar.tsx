@@ -10,9 +10,10 @@ import React from 'react';
 import {
   BookOpen,
   Coins,
-  FileText,
+  FolderKanban,
   Languages,
   ListChecks,
+  MessageSquareText,
   Monitor,
   Moon,
   Settings,
@@ -23,26 +24,37 @@ import { NavTab, ThemeMode } from '../types';
 interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
+  libraryCount: number;
   glossaryCount: number;
   taskCount: number;
   themeMode: ThemeMode;
   onChangeTheme: (mode: ThemeMode) => void;
   hasApiKey: boolean;
+  activeProviderName: string;
   dbType: 'sqlite' | 'mysql';
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeTab,
   onSelectTab,
+  libraryCount,
   glossaryCount,
   taskCount,
   themeMode,
   onChangeTheme,
   hasApiKey,
+  activeProviderName,
   dbType,
 }) => {
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: number }[] = [
-    { id: 'workspace', label: '翻译工作台', icon: <Languages className="w-4 h-4" /> },
+    {
+      id: 'library',
+      label: '文献管理库',
+      icon: <FolderKanban className="w-4 h-4" />,
+      badge: libraryCount,
+    },
+    { id: 'workspace', label: '文献翻译', icon: <Languages className="w-4 h-4" /> },
+    { id: 'text_translate', label: '文本快译', icon: <MessageSquareText className="w-4 h-4" /> },
     {
       id: 'glossary',
       label: '本地词库',
@@ -66,21 +78,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ];
 
   return (
-    <aside className="w-[220px] shrink-0 h-full flex flex-col border-r border-zinc-200/80 dark:border-zinc-800/90 bg-white/60 dark:bg-zinc-900/70 backdrop-blur-xl select-none">
+    <aside className="w-[220px] shrink-0 h-full flex flex-col border-r border-zinc-200/80 dark:border-zinc-800/90 app-sidebar backdrop-blur-xl select-none transition-colors duration-200">
       {/* Top draggable area reserving space for macOS traffic lights */}
       <div className="app-drag h-12 shrink-0" />
 
       {/* Brand Header */}
       <div className="px-4 pb-4 flex items-center gap-2.5">
-        <div className="w-7 h-7 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-sm">
-          <FileText className="w-4 h-4" />
-        </div>
+        <img
+          src="./app-icon.png"
+          alt="全能文献阅读工具"
+          className="w-8 h-8 rounded-lg shadow-sm shrink-0 border border-black/5 dark:border-white/10"
+        />
         <div className="min-w-0">
-          <div className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 leading-tight">
-            文献翻译助手
+          <div className="text-[14px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 leading-tight truncate">
+            全能文献阅读工具
           </div>
           <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-            CS 文献本地翻译器
+            阅读 · 翻译 · 文献管理
           </div>
         </div>
       </div>
@@ -150,7 +164,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 hasApiKey ? 'bg-emerald-500' : 'bg-amber-400'
               }`}
             />
-            <span>DeepSeek API · {hasApiKey ? 'Ready' : '待配置'}</span>
+            <span className="truncate">
+              {activeProviderName} · {hasApiKey ? 'Ready' : '待配置'}
+            </span>
           </div>
           <div className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
             <span>PDFMathTranslate</span>

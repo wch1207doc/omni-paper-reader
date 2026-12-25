@@ -10,10 +10,15 @@
 
 import {
   AppSettings,
+  CacheStats,
   CostSummary,
+  FolderColor,
   GlossaryDomain,
   GlossaryTerm,
+  PaperFolder,
   TermStrategy,
+  TextCacheItem,
+  TextTranslateDirection,
   TranslationTask,
 } from '../types';
 
@@ -106,15 +111,22 @@ export const api = {
       body: JSON.stringify(settings),
     }),
 
-  testDeepSeek: (settings: AppSettings) =>
-    request<{ ok: boolean; message: string; latencyMs: number }>('/api/settings/test-deepseek', {
-      method: 'POST',
-      body: JSON.stringify({
-        deepseekApiKey: settings.deepseekApiKey,
-        deepseekBaseUrl: settings.deepseekBaseUrl,
-        deepseekModel: settings.deepseekModel,
-      }),
-    }),
+  testDeepSeek: (settings: AppSettings) => {
+    const activeId = settings.activeProvider || 'deepseek';
+    const profile = settings.providerProfiles?.[activeId];
+    return request<{ ok: boolean; message: string; latencyMs: number }>(
+      '/api/settings/test-deepseek',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          deepseekApiKey: profile?.apiKey ?? settings.deepseekApiKey,
+          deepseekBaseUrl: profile?.baseUrl ?? settings.deepseekBaseUrl,
+          deepseekModel: profile?.model ?? settings.deepseekModel,
+          providerName: profile?.name || 'DeepSeek',
+        }),
+      }
+    );
+  },
 
   testMysql: (settings: AppSettings) =>
     request<{ ok: boolean; message: string }>('/api/settings/test-mysql', {
@@ -131,10 +143,64 @@ export const api = {
   // -------- PDF 翻译任务 --------
   fetchTasks: () => request<TranslationTask[]>('/api/tasks'),
 
-  startTranslation: (filePath: string, fileName: string, domain: GlossaryDomain) =>
-    request<TranslationTask>('/api/tasks/translate', {
+  startTranslation: (
+    filePath: string,
+    fileName: string,
+    domain: GlossaryDomain,
+    forceRetranslate = false,
+    folderId?: string | null
+  ) =>
+    request<TranslationTask & { fromCache?: boolean }>('/api/tasks/translate', {
       method: 'POST',
-      body: JSON.stringify({ filePath, fileName, domain }),
+      body: JSON.stringify({
+        filePath,
+        fileName,
+        domain,
+        forceRetranslate,
+        folderId: folderId || null,
+      }),
+    }),
+
+  updateTaskMetadata: (
+    taskId: string,
+    patch: {
+      title?: string;
+      folderId?: string;
+      isStarred?: boolean;
+      keepForever?: boolean;
+      tags?: string[];
+      userNote?: string;
+    }
+  ) =>
+    request<TranslationTask>(`/api/tasks/${taskId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  renameTask: (taskId: string, title: string) =>
+    request<TranslationTask>(`/api/tasks/${taskId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+
+  // -------- 文献管理文件夹 CRUD --------
+  fetchFolders: () => request<PaperFolder[]>('/api/folders'),
+
+  createFolder: (name: string, color: FolderColor = 'blue') =>
+    request<PaperFolder>('/api/folders', {
+      method: 'POST',
+      body: JSON.stringify({ name, color }),
+    }),
+
+  updateFolder: (folderId: string, name: string, color: FolderColor) =>
+    request<PaperFolder>(`/api/folders/${folderId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name, color }),
+    }),
+
+  deleteFolder: (folderId: string) =>
+    request<{ deleted: boolean }>(`/api/folders/${folderId}`, {
+      method: 'DELETE',
     }),
 
   fetchTaskDetail: (taskId: string) => request<TranslationTask>(`/api/tasks/${taskId}`),
@@ -152,4 +218,122 @@ export const api = {
   // 生成 PDF 的内联流式预览地址（支持 original 原文 / mono 纯中文 / dual 双语版）
   getTaskPdfUrl: (taskId: string, kind: 'original' | 'mono' | 'dual' = 'mono') =>
     `${API_BASE}/api/tasks/${taskId}/pdf/${kind}?t=${Date.now()}`,
+
+  /**
+   * 粘贴文本实时流式翻译（SSE + AbortSignal）：
+   * 使用原生 fetch ReadableStream 逐块解析 `data: {...}\n\n` 事件，
+   * 支持在用户连续粘贴新段落时通过 AbortController 立刻中断上一次流式请求。
+   */
+  streamTextTranslation: async (
+    params: {
+      text: string;
+      direction: TextTranslateDirection;
+      domain: string;
+      cleanPdfLineBreaks: boolean;
+      preserveCodeAndCommands: boolean;
+      forceRefresh?: boolean;
+    },
+    callbacks: {
+      onMeta?: (meta: {
+        direction: 'en2zh' | 'zh2en';
+        cleanedText: string;
+        matchedTerms: GlossaryTerm[];
+        protectedTokens?: string[];
+        fromCache?: boolean;
+        cacheHitCount?: number;
+      }) => void;
+      onDelta?: (piece: string) => void;
+      onDone?: (
+        usage: {
+          inputTokens: number;
+          outputTokens: number;
+          costRmb: number;
+          model: string;
+        },
+        fromCache?: boolean
+      ) => void;
+    },
+    signal?: AbortSignal
+  ) => {
+    const res = await fetch(`${API_BASE}/api/translate/text/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal,
+    });
+
+    if (!res.ok) {
+      let detail = `翻译失败 (${res.status})`;
+      try {
+        const errData = await res.json();
+        if (errData?.detail) detail = String(errData.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) throw new Error('浏览器内核不支持流式读取');
+
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split('\n\n');
+      buffer = events.pop() || '';
+
+      for (const evt of events) {
+        const line = evt
+          .split('\n')
+          .find((l) => l.startsWith('data:'));
+        if (!line) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr) continue;
+        const payload = JSON.parse(jsonStr);
+
+        if (payload.type === 'meta') {
+          callbacks.onMeta?.(payload);
+        } else if (payload.type === 'delta') {
+          callbacks.onDelta?.(payload.content || '');
+        } else if (payload.type === 'done') {
+          callbacks.onDone?.(payload.usage, Boolean(payload.fromCache));
+        } else if (payload.type === 'error') {
+          throw new Error(payload.message || '流式翻译中断');
+        }
+      }
+    }
+  },
+
+  // -------- 本地翻译缓存与历史记录管理 --------
+  fetchTextHistory: (q = '') =>
+    request<TextCacheItem[]>(`/api/translate/text/history?q=${encodeURIComponent(q)}`),
+
+  renameTextHistory: (itemId: string, title: string) =>
+    request<TextCacheItem>(`/api/translate/text/history/${itemId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+
+  deleteTextHistory: (itemId: string) =>
+    request<{ deleted: boolean }>(`/api/translate/text/history/${itemId}`, {
+      method: 'DELETE',
+    }),
+
+  fetchCacheStats: () => request<CacheStats>('/api/cache/stats'),
+
+  cleanupCache: (opts: { clearAllText?: boolean; cleanExpiredPdf?: boolean }) =>
+    request<{
+      deletedTextCount: number;
+      deletedPdfFiles: number;
+      freedBytes: number;
+      stats: CacheStats;
+    }>('/api/cache/cleanup', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
 };

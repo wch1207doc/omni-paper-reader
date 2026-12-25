@@ -119,7 +119,7 @@ export const GlossaryView: React.FC<GlossaryViewProps> = ({
   };
 
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col bg-[#f5f5f7] dark:bg-[#18181b]">
+    <div className="flex-1 min-w-0 h-full flex flex-col app-canvas transition-colors duration-200">
       {/* Header */}
       <header className="app-drag h-12 shrink-0 px-6 flex items-center justify-between bg-white/80 dark:bg-zinc-900/80 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
         <div className="flex items-center gap-2">

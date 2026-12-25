@@ -34,6 +34,8 @@ from database import (
     SessionLocal,
     TranslationTaskModel,
     load_settings,
+    rename_task_output_dir_to_chinese,
+    resolve_active_llm_config,
 )
 from glossary_engine import (
     build_glossary_prompt_block,
@@ -53,10 +55,12 @@ _APPENDIX_HEADING_RE = re.compile(
 )
 
 
-def test_deepseek_connection(api_key: str, base_url: str, model: str) -> Tuple[bool, str, int]:
-    """真实测试 DeepSeek API 连通性，返回 (是否成功, 提示消息, 延迟毫秒)。"""
+def test_deepseek_connection(
+    api_key: str, base_url: str, model: str, provider_name: str = "DeepSeek"
+) -> Tuple[bool, str, int]:
+    """真实测试当前所选大模型 API 连通性（兼容 DeepSeek / 通义千问 / 豆包 / 智谱 / Kimi / OpenAI）。"""
     if not api_key.strip():
-        return False, "请先填写 DeepSeek API Key", 0
+        return False, f"请先填写 {provider_name} 的 API Key", 0
 
     start = time.perf_counter()
     try:
@@ -67,9 +71,9 @@ def test_deepseek_connection(api_key: str, base_url: str, model: str) -> Tuple[b
             max_tokens=5,
         )
         latency_ms = int((time.perf_counter() - start) * 1000)
-        return True, f"DeepSeek API 连接成功（模型：{model}，延迟 {latency_ms}ms）", latency_ms
+        return True, f"{provider_name} 连接成功（模型：{model}，延迟 {latency_ms}ms）", latency_ms
     except Exception as exc:
-        return False, f"连接失败：{exc}", 0
+        return False, f"{provider_name} 连接失败：{exc}", 0
 
 
 def _update_task(task_id: str, **fields: Any) -> None:
@@ -275,6 +279,50 @@ ${{text}}
     return Path(tmp.name)
 
 
+def _translate_title_to_chinese(
+    file_name: str,
+    first_pages_text: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+) -> str:
+    """当未开启论文解析时，轻量调用大模型提取并翻译论文中文标题，用于给译文输出文件夹命名。"""
+    stem = Path(file_name).stem
+    if len(re.findall(r"[\u4e00-\u9fff]", stem)) >= 4:
+        return stem
+    snippet = (first_pages_text or "").strip()[:600]
+    try:
+        client = OpenAI(api_key=api_key, base_url=base_url, timeout=20.0)
+        resp = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "你是一位学术编辑。请根据给定的论文首页内容或文件名，输出这篇论文最准确的简明中文标题。只输出中文标题本身，不要加引号、书名号或任何解释，不超过 45 字。",
+                },
+                {"role": "user", "content": f"文件名：{stem}\n\n首页摘录：\n{snippet}"},
+            ],
+            temperature=0.1,
+            max_tokens=80,
+        )
+        zh = (resp.choices[0].message.content or "").strip().strip("《》\"'“”")
+        return zh or stem
+    except Exception:
+        return stem
+
+
+def _apply_chinese_output_folder(task_id: str, zh_title: str) -> None:
+    """线程安全地把指定任务的输出目录重命名为论文中文名并持久化更新路径。"""
+    if not zh_title or not zh_title.strip():
+        return
+    with SessionLocal() as db:
+        task = db.get(TranslationTaskModel, task_id)
+        if not task:
+            return
+        rename_task_output_dir_to_chinese(task, zh_title)
+        db.commit()
+
+
 def run_analysis_for_task(task_id: str) -> None:
     """
     为指定任务生成（或重新生成）论文结构化精读解析与 CCF 2026 等级评定。
@@ -287,11 +335,19 @@ def run_analysis_for_task(task_id: str) -> None:
         if not task:
             return
         input_path = task.input_path
+        existing_out_dir = (
+            Path(task.output_mono_path).parent
+            if task.output_mono_path and Path(task.output_mono_path).parent.exists()
+            else (
+                Path(task.output_dual_path).parent
+                if task.output_dual_path and Path(task.output_dual_path).parent.exists()
+                else (OUTPUT_DIR / task_id)
+            )
+        )
         settings = load_settings(db)
 
-    api_key = (settings.get("deepseekApiKey") or "").strip()
-    base_url = (settings.get("deepseekBaseUrl") or "https://api.deepseek.com").strip()
-    model = (settings.get("deepseekModel") or "deepseek-chat").strip()
+    provider_id, provider_name, api_key, base_url, model = resolve_active_llm_config(settings)
+    model_display = f"{provider_name} · {model}"
 
     if not api_key or not Path(input_path).exists():
         _update_task(task_id, analysis_status="failed")
@@ -305,6 +361,7 @@ def run_analysis_for_task(task_id: str) -> None:
             api_key=api_key,
             base_url=base_url,
             model=model,
+            output_dir=existing_out_dir,
         )
         usage = result.get("usage") or {}
         _update_task(
@@ -313,8 +370,13 @@ def run_analysis_for_task(task_id: str) -> None:
             analysis_cost_rmb=float(usage.get("costRmb", 0.0)),
             analysis_input_tokens=int(usage.get("inputTokens", 0)),
             analysis_output_tokens=int(usage.get("outputTokens", 0)),
+            analysis_model=model_display,
             analysis_json=_json.dumps(result, ensure_ascii=False),
         )
+        # 解析出权威中文标题后，立刻把该论文的译文文件夹重命名为翻译后的中文名
+        zh_title = str(result.get("title") or "").strip()
+        if zh_title:
+            _apply_chinese_output_folder(task_id, zh_title)
     except Exception as exc:
         _update_task(
             task_id,
@@ -332,14 +394,14 @@ def run_translation_pipeline(task_id: str) -> None:
         if not task:
             return
         input_path = task.input_path
+        file_name = task.file_name
         domain = task.domain
         settings = load_settings(db)
         glossary_rows = db.query(GlossaryTermModel).all()
         glossary = [row.to_dict() for row in glossary_rows]
 
-    api_key = (settings.get("deepseekApiKey") or "").strip()
-    base_url = (settings.get("deepseekBaseUrl") or "https://api.deepseek.com").strip()
-    model = (settings.get("deepseekModel") or "deepseek-chat").strip()
+    provider_id, provider_name, api_key, base_url, model = resolve_active_llm_config(settings)
+    model_display = f"{provider_name} · {model}"
     concurrency = int(settings.get("concurrency") or 8)
     skip_references = bool(settings.get("skipReferences", True))
 
@@ -347,8 +409,8 @@ def run_translation_pipeline(task_id: str) -> None:
         _update_task(
             task_id,
             status="failed",
-            stage="缺少 DeepSeek API Key",
-            error_message="请先在「引擎设置」中填入 DeepSeek API Key 后再试。",
+            stage=f"缺少 {provider_name} API Key",
+            error_message=f"请先在「引擎设置」中填入 {provider_name} 的 API Key 后再试。",
         )
         return
 
@@ -388,11 +450,12 @@ def run_translation_pipeline(task_id: str) -> None:
             pages=total_pages,
             cost_estimate=est_cost,
             translate_cost_rmb=round(est_translate_rmb, 4),
+            translate_model=model_display,
         )
 
         # ---------------- 阶段 2：摘要自动抽取本文专有名词 ----------------
         if settings.get("autoExtractTerms", True):
-            _update_task(task_id, progress=25, stage="DeepSeek 正在扫描摘要抽取术语...")
+            _update_task(task_id, progress=25, stage=f"{provider_name} 正在扫描摘要抽取术语...")
             auto_terms = extract_paper_terms(
                 first_pages_text=first_pages_text,
                 api_key=api_key,
@@ -433,12 +496,19 @@ def run_translation_pipeline(task_id: str) -> None:
             task_id,
             progress=40,
             matched_terms=len(matched),
-            stage=f"PDFMathTranslate + DeepSeek ({concurrency}路并发) 翻译中{skip_note}...",
+            stage=f"PDFMathTranslate + {provider_name} ({concurrency}路并发) 翻译中{skip_note}...",
         )
 
         # ---------------- 阶段 3：调用 PDFMathTranslate (pdf2zh) ----------------
         task_output_dir = OUTPUT_DIR / task_id
         task_output_dir.mkdir(parents=True, exist_ok=True)
+
+        # DeepSeek 官方地址用 -s deepseek；豆包/通义千问/智谱/Kimi/OpenAI/自定义均走通用 OpenAI 兼容协议 (-s openai)
+        use_deepseek_native = (
+            provider_id == "deepseek"
+            and base_url.rstrip("/") in ("https://api.deepseek.com", "https://api.deepseek.com/v1")
+        )
+        service_name = "deepseek" if use_deepseek_native else "openai"
 
         pdf2zh_bin = Path(sys.executable).parent / "pdf2zh"
         cmd = [
@@ -449,7 +519,7 @@ def run_translation_pipeline(task_id: str) -> None:
             "-lo",
             "zh",
             "-s",
-            "deepseek",
+            service_name,
             "-t",
             str(concurrency),
             "-o",
@@ -465,8 +535,13 @@ def run_translation_pipeline(task_id: str) -> None:
             cmd.extend(["-p", _format_page_ranges(pages_to_translate)])
 
         env = os.environ.copy()
-        env["DEEPSEEK_API_KEY"] = api_key
-        env["DEEPSEEK_MODEL"] = model
+        if use_deepseek_native:
+            env["DEEPSEEK_API_KEY"] = api_key
+            env["DEEPSEEK_MODEL"] = model
+        else:
+            env["OPENAI_API_KEY"] = api_key
+            env["OPENAI_BASE_URL"] = base_url
+            env["OPENAI_MODEL"] = model
         env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
         proc = subprocess.run(
@@ -511,9 +586,19 @@ def run_translation_pipeline(task_id: str) -> None:
             duration=elapsed,
         )
 
-        # 如果用户在设置中开启了「翻译时自动生成论文解析」，顺带生成 CCF 2026 评级与精读报告
+        # 如果用户在设置中开启了「翻译时自动生成论文解析」，顺带生成 CCF 2026 评级与精读报告并按中文标题重命名输出文件夹；
+        # 否则单独把论文题目翻译成中文，作为译文输出文件夹名。
         if settings.get("autoGenerateAnalysis", True):
             run_analysis_for_task(task_id)
+        else:
+            zh_title = _translate_title_to_chinese(
+                file_name=file_name,
+                first_pages_text=first_pages_text,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+            )
+            _apply_chinese_output_folder(task_id, zh_title)
 
     except Exception as exc:
         _update_task(

@@ -134,6 +134,51 @@ export const INITIAL_TASKS: TranslationTask[] = [
 ];
 
 export const INITIAL_SETTINGS: AppSettings = {
+  activeProvider: 'deepseek',
+  providerProfiles: {
+    deepseek: {
+      name: 'DeepSeek',
+      apiKey: '',
+      baseUrl: 'https://api.deepseek.com',
+      model: 'deepseek-chat',
+    },
+    qwen: {
+      name: '通义千问 (Qwen)',
+      apiKey: '',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-plus',
+    },
+    doubao: {
+      name: '豆包 (火山引擎)',
+      apiKey: '',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+      model: 'doubao-1-5-pro-32k-250115',
+    },
+    zhipu: {
+      name: '智谱清言 (GLM)',
+      apiKey: '',
+      baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+      model: 'glm-4-flash',
+    },
+    kimi: {
+      name: 'Kimi (月之暗面)',
+      apiKey: '',
+      baseUrl: 'https://api.moonshot.cn/v1',
+      model: 'moonshot-v1-8k',
+    },
+    openai: {
+      name: 'OpenAI',
+      apiKey: '',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+    },
+    custom: {
+      name: '自定义兼容接口',
+      apiKey: '',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'qwen2.5:14b',
+    },
+  },
   deepseekApiKey: '',
   deepseekBaseUrl: 'https://api.deepseek.com',
   deepseekModel: 'deepseek-chat',
@@ -145,6 +190,9 @@ export const INITIAL_SETTINGS: AppSettings = {
   skipReferences: true,
   autoGenerateAnalysis: true,
   uiFontSize: 16,
+  colorTheme: 'chrome_blue',
+  cacheRetentionDays: 30,
+  autoCleanPdfCache: false,
   dbType: 'sqlite',
   mysqlHost: '127.0.0.1',
   mysqlPort: '3306',
