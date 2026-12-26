@@ -117,6 +117,8 @@ export interface TextCacheItem {
   preserveCode: boolean;
   protectedTokens: string[];
   matchedTerms: GlossaryTerm[];
+  model?: string;
+  costRmb?: number;
   hitCount: number;
   createdAt: string;
   lastUsedAt: string;

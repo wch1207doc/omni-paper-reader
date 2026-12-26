@@ -36,6 +36,7 @@ interface TextTranslateViewProps {
   selectedDomain: string;
   backendOnline: boolean;
   hasApiKey: boolean;
+  activeEngineLabel?: string;
   cacheRetentionDays: number;
   textHistory: TextCacheItem[];
   loadedHistoryItem: TextCacheItem | null;
@@ -71,6 +72,7 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
   selectedDomain,
   backendOnline,
   hasApiKey,
+  activeEngineLabel = 'AI 引擎',
   cacheRetentionDays,
   textHistory,
   loadedHistoryItem,
@@ -87,8 +89,8 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
   const [resolvedDirection, setResolvedDirection] = useState<'en2zh' | 'zh2en'>('en2zh');
   const [domain, setDomain] = useState<string>(selectedDomain || '编程与开发');
   const [autoTranslate, setAutoTranslate] = useState<boolean>(true);
-  // 默认关闭「合并 PDF 断行」，优先完整保留复制来的编程帮助文档换行与缩进位置
-  const [cleanPdfBreaks, setCleanPdfBreaks] = useState<boolean>(false);
+  // 默认开启智能 PDF 断行清理：普通英文自动合并异常断行，真实代码/CLI帮助文档自动检测并原样保留缩进
+  const [cleanPdfBreaks, setCleanPdfBreaks] = useState<boolean>(true);
   // 编程文档模式（默认开启）：自动识别 CLI 命令、--flag 参数、函数/变量名，并启用等宽字体逐行对齐
   const [preserveCodeAndCommands, setPreserveCodeAndCommands] = useState<boolean>(true);
   // 视图布局：'split' 左右分栏（可编辑 + 同步滚动）| 'aligned' 逐行精准对照（带行号，每一行水平强制对齐）
@@ -103,6 +105,7 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
     costRmb: number;
     latencySec: number;
     fromCache?: boolean;
+    model?: string;
   } | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -157,9 +160,10 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
     setFromCache(true);
     setUsageInfo({
       tokens: 0,
-      costRmb: 0,
+      costRmb: item.costRmb || 0,
       latencySec: 0,
       fromCache: true,
+      model: item.model || undefined,
     });
   };
 
@@ -190,7 +194,7 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
     }
     if (!hasApiKey) {
       onGoSettings();
-      onNotify('请先在「引擎设置」中填入 DeepSeek API Key');
+      onNotify(`请先在「引擎设置」中填入 ${activeEngineLabel} 的 API Key`);
       return;
     }
 
@@ -239,6 +243,7 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
               costRmb: usage?.costRmb || 0,
               latencySec,
               fromCache: isCached,
+              model: usage?.model || activeEngineLabel,
             });
             onRefreshTextHistory();
             if (!isCached) {
@@ -702,7 +707,7 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
                   {fromCache && sourceText.trim() && !isStreaming && (
                     <button
                       onClick={() => runTranslate(undefined, true)}
-                      title="忽略本地缓存，重新调用 DeepSeek 翻译并覆盖缓存"
+                      title={`忽略本地缓存，重新调用 ${activeEngineLabel} 翻译并覆盖缓存`}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 transition-colors"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
@@ -805,16 +810,16 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
                   {usageInfo ? (
                     usageInfo.fromCache ? (
                       <span className="text-emerald-600 dark:text-emerald-400">
-                        本地缓存秒开 · 0 Token · ¥0.00
+                        {usageInfo.model ? `${usageInfo.model} · ` : ''}本地缓存秒开 · 0 Token · ¥0.00
                       </span>
                     ) : (
                       <span>
-                        耗时 {usageInfo.latencySec.toFixed(1)}s · {usageInfo.tokens} Token · 约 ¥
+                        {usageInfo.model ? `${usageInfo.model} · ` : ''}耗时 {usageInfo.latencySec.toFixed(1)}s · {usageInfo.tokens} Token · 约 ¥
                         {usageInfo.costRmb.toFixed(4)}
                       </span>
                     )
                   ) : (
-                    <span>DeepSeek 流式加速</span>
+                    <span>当前引擎：{activeEngineLabel} · 流式加速</span>
                   )}
                 </div>
               </div>

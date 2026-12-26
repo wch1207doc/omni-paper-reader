@@ -37,6 +37,7 @@ import {
 interface WorkspaceViewProps {
   activePdf: ActivePdfDocument | null;
   activeTask?: TranslationTask;
+  activeEngineLabel?: string;
   readerMode: ReaderMode;
   onChangeReaderMode: (mode: ReaderMode) => void;
   selectedDomain: GlossaryDomain;
@@ -64,6 +65,7 @@ const DEMO_PAGE_TERM_NAMES = [
 export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   activePdf,
   activeTask,
+  activeEngineLabel = 'AI 翻译引擎',
   readerMode,
   onChangeReaderMode,
   selectedDomain,
@@ -344,7 +346,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
             ) : (
               <CheckCircle2 className="w-3.5 h-3.5" />
             )}
-            {isRetranslating ? 'DeepSeek 重译中...' : 'DeepSeek 并发翻译'}
+            {isRetranslating ? `${activeEngineLabel} 重译中...` : `${activeEngineLabel} 并发翻译`}
           </span>
           <ArrowRight className="w-3 h-3 text-zinc-400" />
           <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
@@ -459,7 +461,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                           翻译未成功
                         </h3>
                         <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-5 break-words">
-                          {activeTask.errorMessage || '请检查 DeepSeek API Key 与网络'}
+                          {activeTask.errorMessage || `请检查当前引擎（${activeEngineLabel}）的 API Key 与网络`}
                         </p>
                         <button
                           onClick={onStartTranslate}
@@ -475,7 +477,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                             本地 PDF 已就绪
                           </h3>
                           <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-5">
-                            将自动调用 PyMuPDF 抽取摘要术语 → 注入本地 CS 词库 → 使用 PDFMathTranslate + DeepSeek 生成原版排版中文 PDF。
+                            将自动调用 PyMuPDF 抽取摘要术语 → 注入本地 CS 词库 → 使用 PDFMathTranslate + {activeEngineLabel} 生成原版排版中文 PDF。
                           </p>
                         </div>
                         <button

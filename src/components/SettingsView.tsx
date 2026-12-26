@@ -204,9 +204,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const updateField = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     const next = { ...settings, [key]: value };
     onChangeSettings(next);
-    // 主题配色、全局字号等个人外观偏好修改后立刻自动同步到云端，避免忘记点右上角保存
+    // 主题配色、全局字号、缓存周期与「已填好 Key 的引擎切换」修改后立刻自动同步云端，彻底防止忘记点保存！
     if (key === 'colorTheme' || key === 'uiFontSize' || key === 'cacheRetentionDays') {
       onSaveSettings(next);
+    } else if (key === 'activeProvider') {
+      const targetId = value as LlmProviderId;
+      const targetKey = (next.providerProfiles?.[targetId]?.apiKey || '').trim();
+      if (targetKey) {
+        onSaveSettings(next);
+      }
     }
   };
 
@@ -220,7 +226,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const activeProviderMeta =
     PROVIDER_META.find((p) => p.id === activeProviderId) || PROVIDER_META[0];
 
-  const updateActiveProfile = (patch: Partial<LlmProviderProfile>) => {
+  const updateActiveProfile = (patch: Partial<LlmProviderProfile>, autoSaveIfConfigured = false) => {
     const nextProfile: LlmProviderProfile = { ...activeProfile, ...patch };
     const nextProfiles = {
       ...(settings.providerProfiles || {}),
@@ -239,6 +245,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         : {}),
     };
     onChangeSettings(nextSettings);
+    if (autoSaveIfConfigured && nextProfile.apiKey.trim()) {
+      onSaveSettings(nextSettings);
+    }
   };
 
   const [localPaperCache, setLocalPaperCache] = useState<LocalPaperCacheInfo | null>(null);
@@ -399,12 +408,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {/* 卡片 1：多厂商 AI 翻译与解析引擎配置（DeepSeek / 通义千问 / 豆包 / 智谱 / Kimi / OpenAI / 自定义） */}
           <section className="p-6 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 shadow-sm space-y-4">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-base font-semibold text-zinc-900 dark:text-zinc-100">
                 <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                 <span>AI 翻译与解析引擎</span>
               </div>
-              <span className="text-xs text-zinc-400">各平台 Key 独立保存，切换不丢失</span>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-medium font-mono">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                当前启用：{activeProfile.name} · {activeProfile.model}
+              </span>
             </div>
 
             {/* 服务商一键切换胶囊 */}
@@ -490,7 +502,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {activeProviderMeta.models.map((m) => (
                   <button
                     key={m.id}
-                    onClick={() => updateActiveProfile({ model: m.id })}
+                    onClick={() => updateActiveProfile({ model: m.id }, true)}
                     className={`px-2 py-1 rounded-md text-[11px] font-mono transition-colors ${
                       activeProfile.model === m.id
                         ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400 font-semibold border border-blue-500/40'
@@ -521,12 +533,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </div>
 
-              <button
-                onClick={onTestDeepSeek}
-                className="px-4 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 text-sm font-medium transition-colors shrink-0"
-              >
-                测试当前 API 连通性
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={onTestDeepSeek}
+                  className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 text-sm font-medium transition-colors"
+                >
+                  测试当前 API
+                </button>
+                <button
+                  onClick={() => onSaveSettings(settings)}
+                  className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium shadow-sm transition-colors"
+                >
+                  保存并启用此引擎
+                </button>
+              </div>
             </div>
           </section>
 

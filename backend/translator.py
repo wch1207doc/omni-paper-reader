@@ -590,6 +590,7 @@ def run_translation_pipeline(task_id: str) -> None:
         return
 
     prompt_file: Optional[Path] = None
+    pdf2zh_config_file: Optional[Path] = None
     try:
         # ---------------- 阶段 1：读取 PDF 元信息与参考文献范围 ----------------
         _update_task(task_id, status="translating", progress=10, stage="版面分析与参考文献检测中...")
@@ -673,12 +674,44 @@ def run_translation_pipeline(task_id: str) -> None:
         task_output_dir = get_user_output_root(user_id) / task_id
         task_output_dir.mkdir(parents=True, exist_ok=True)
 
-        # DeepSeek 官方地址用 -s deepseek；豆包/通义千问/智谱/Kimi/OpenAI/自定义均走通用 OpenAI 兼容协议 (-s openai)
+        # DeepSeek 官方地址用 -s deepseek:<model>；通义千问/豆包/智谱/Kimi/OpenAI/自定义均走通用 OpenAI 兼容协议 (-s openai:<model>)
         use_deepseek_native = (
             provider_id == "deepseek"
             and base_url.rstrip("/") in ("https://api.deepseek.com", "https://api.deepseek.com/v1")
         )
         service_name = "deepseek" if use_deepseek_native else "openai"
+        service_arg = f"{service_name}:{model}" if model else service_name
+
+        # 关键修复：为每个翻译任务生成独立隔离的 pdf2zh config.json，并通过 --config 传入！
+        # 彻底杜绝多用户/切换模型时互相覆盖全局 ~/.config/PDFMathTranslate/config.json 导致串用旧 DeepSeek Key 的问题。
+        import json as _json
+
+        isolated_envs = (
+            {
+                "DEEPSEEK_API_KEY": api_key,
+                "DEEPSEEK_MODEL": model,
+            }
+            if use_deepseek_native
+            else {
+                "OPENAI_API_KEY": api_key,
+                "OPENAI_BASE_URL": base_url,
+                "OPENAI_MODEL": model,
+            }
+        )
+        tmp_cfg = tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix="_pdf2zh_config.json",
+            delete=False,
+        )
+        tmp_cfg.write(
+            _json.dumps(
+                {"translators": [{"name": service_name, "envs": isolated_envs}]},
+                ensure_ascii=False,
+            )
+        )
+        tmp_cfg.close()
+        pdf2zh_config_file = Path(tmp_cfg.name)
 
         pdf2zh_bin = Path(sys.executable).parent / "pdf2zh"
         cmd = [
@@ -689,13 +722,17 @@ def run_translation_pipeline(task_id: str) -> None:
             "-lo",
             "zh",
             "-s",
-            service_name,
+            service_arg,
             "-t",
             str(concurrency),
             "-o",
             str(task_output_dir),
             "--prompt",
             str(prompt_file),
+            "--config",
+            str(pdf2zh_config_file),
+            # 跳过 pdf2zh 全局跨用户旧缓存，保证切换千问/豆包等模型后 100% 走新选模型实时翻译
+            "--ignore-cache",
             # 关键修复：跳过字体子集化，彻底解决论文矢量图表内文字变乱码/方块的问题
             "--skip-subset-fonts",
         ]
@@ -704,19 +741,31 @@ def run_translation_pipeline(task_id: str) -> None:
         if pure_ref_pages and pages_to_translate:
             cmd.extend(["-p", _format_page_ranges(pages_to_translate)])
 
+        # 彻底清空可能残留的旧引擎环境变量，只注入本次任务选中的服务商凭证
         env = os.environ.copy()
-        if use_deepseek_native:
-            env["DEEPSEEK_API_KEY"] = api_key
-            env["DEEPSEEK_MODEL"] = model
-        else:
-            env["OPENAI_API_KEY"] = api_key
-            env["OPENAI_BASE_URL"] = base_url
-            env["OPENAI_MODEL"] = model
+        for stale_key in (
+            "DEEPSEEK_API_KEY",
+            "DEEPSEEK_MODEL",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "OPENAI_MODEL",
+        ):
+            env.pop(stale_key, None)
+        env.update(isolated_envs)
         env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
         # 若服务器本地已缓存 ONNX 版面检测模型，强制开启离线模式跳过联网校验，消除启动等待
         local_onnx = Path.home() / ".cache" / "babeldoc" / "models" / "doclayout_yolo_docstructbench_imgsz1024.onnx"
         if local_onnx.exists() and local_onnx.stat().st_size > 10 * 1024 * 1024:
             env["HF_HUB_OFFLINE"] = "1"
+
+        write_user_log(
+            level="INFO",
+            category="translate",
+            summary=f"开始翻译《{file_name}》| 引擎：{model_display}",
+            detail=f"task_id={task_id}\nprovider={provider_id}\nservice={service_arg}\nbase_url={base_url}",
+            user_id=user_id,
+            task_id=task_id,
+        )
 
         proc = subprocess.run(
             cmd,
@@ -824,3 +873,5 @@ def run_translation_pipeline(task_id: str) -> None:
     finally:
         if prompt_file and prompt_file.exists():
             prompt_file.unlink(missing_ok=True)
+        if pdf2zh_config_file and pdf2zh_config_file.exists():
+            pdf2zh_config_file.unlink(missing_ok=True)

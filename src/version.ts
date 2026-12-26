@@ -5,7 +5,7 @@
  * 从 0.1 起步，五端（Mac / Windows / vivo Pad 安卓 / iPhone iOS / Web）统一以 APP_VERSION 为准；
  * 每次启动静默请求云端 `/api/system/info` 对比 `appVersion`，有新版本才弹窗提示，无更新完全静默。
  */
-export const APP_VERSION = '0.21';
+export const APP_VERSION = '0.22';
 
 /** 比较两个点分版本号（如 "0.2" vs "0.1"、"0.10" vs "0.2"）：a > b 返回 1，相等返回 0，a < b 返回 -1 */
 export function compareVersions(a: string, b: string): number {

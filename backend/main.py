@@ -1068,7 +1068,12 @@ def start_translation_task(
     if not pdf_path.exists():
         raise HTTPException(status_code=400, detail="选中的本地 PDF 文件不存在")
 
-    # 检查当前用户是否已有同一 PDF 的已完成翻译且译文文件仍在磁盘上，直接 0 花费复用
+    # 获取当前用户启用的引擎名称，确保切换千问/豆包等新模型重传同篇论文时不会误复用旧模型的译文
+    _settings_now = load_settings(db, user_id=current_user.id)
+    _pid_now, _pname_now, _akey_now, _burl_now, _mod_now = resolve_active_llm_config(_settings_now)
+    current_model_display = f"{_pname_now} · {_mod_now}"
+
+    # 检查当前用户是否已有同一 PDF 且使用【相同模型】的已完成翻译，直接 0 花费复用
     if not req.forceRetranslate:
         resolved_input = str(pdf_path.resolve())
         existing_tasks = (
@@ -1083,11 +1088,12 @@ def start_translation_task(
         for old in existing_tasks:
             same_path = old.input_path and str(Path(old.input_path).resolve()) == resolved_input
             same_name = (old.file_name or "").strip().lower() == req.fileName.strip().lower()
+            same_model = (old.translate_model or "") == current_model_display
             has_local_output = bool(
                 (old.output_mono_path and Path(old.output_mono_path).exists())
                 or (old.output_dual_path and Path(old.output_dual_path).exists())
             )
-            if (same_path or same_name) and has_local_output:
+            if (same_path or same_name) and same_model and has_local_output:
                 if req.folderId and not old.folder_id:
                     old.folder_id = req.folderId
                     db.commit()
@@ -1105,7 +1111,8 @@ def start_translation_task(
         folder_id=req.folderId or None,
         status="queued",
         progress=0,
-        stage="已加入队列，准备开始...",
+        stage=f"已加入队列（引擎：{current_model_display}），准备开始...",
+        translate_model=current_model_display,
     )
     db.add(task)
     db.commit()
@@ -1150,7 +1157,11 @@ async def upload_and_translate_pdf(
     if not content[:5] == b"%PDF-":
         raise HTTPException(status_code=400, detail="文件内容不是合法的 PDF 文档")
 
-    # 按文件 SHA-256 去重：同一用户重复上传同一篇已翻译文献时 0 花费直接秒开
+    # 按文件 SHA-256 + 当前启用模型去重：同一用户用【同一模型】重复上传时 0 花费秒开；切换新模型后自动用新模型重新翻译！
+    _settings_up = load_settings(db, user_id=current_user.id)
+    _pid_up, _pname_up, _akey_up, _burl_up, _mod_up = resolve_active_llm_config(_settings_up)
+    current_upload_model = f"{_pname_up} · {_mod_up}"
+
     file_hash = hashlib.sha256(content).hexdigest()[:16]
     upload_dir = get_user_upload_root(current_user.id)
     safe_stem = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", Path(raw_name).stem).strip(" .")[:80] or "paper"
@@ -1168,11 +1179,12 @@ async def upload_and_translate_pdf(
         )
         for old in existing_tasks:
             same_hash = old.input_path and file_hash in Path(old.input_path).name
+            same_model = (old.translate_model or "") == current_upload_model
             has_local_output = bool(
                 (old.output_mono_path and Path(old.output_mono_path).exists())
                 or (old.output_dual_path and Path(old.output_dual_path).exists())
             )
-            if same_hash and has_local_output:
+            if same_hash and same_model and has_local_output:
                 if folderId and not old.folder_id:
                     old.folder_id = folderId
                     db.commit()
@@ -1192,7 +1204,8 @@ async def upload_and_translate_pdf(
         folder_id=(folderId or "").strip() or None,
         status="queued",
         progress=0,
-        stage="已上传至云端，加入翻译队列...",
+        stage=f"已上传至云端（引擎：{current_upload_model}），加入翻译队列...",
+        translate_model=current_upload_model,
     )
     db.add(task)
     db.commit()
@@ -1737,9 +1750,10 @@ def stream_text_translation(
             f"{glossary_block}"
         )
 
-    # 计算当前用户隔离的缓存唯一指纹：包含智能代码判定结果，彻底避免命中旧版误判缓存
+    # 计算当前用户 + 当前启用模型隔离的缓存指纹：切换千问/豆包等模型后绝不误读旧模型的历史缓存！
+    model_display = f"{provider_name} · {model}"
     cache_key = hashlib.sha256(
-        f"v2|{user_id}|{direction}|{req.domain or '通用 CS'}|{int(is_real_code_doc)}|{effective_text}".encode("utf-8")
+        f"v3|{user_id}|{model_display}|{direction}|{req.domain or '通用 CS'}|{int(is_real_code_doc)}|{effective_text}".encode("utf-8")
     ).hexdigest()
 
     if not req.forceRefresh:
@@ -1766,6 +1780,7 @@ def stream_text_translation(
                     "protectedTokens": cached_dict["protectedTokens"],
                     "fromCache": True,
                     "cacheHitCount": cached_dict["hitCount"],
+                    "model": cached_dict.get("model") or model_display,
                 }
                 yield f"data: {json.dumps(meta_payload, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'delta', 'content': cached_dict['translatedText']}, ensure_ascii=False)}\n\n"
@@ -1776,7 +1791,7 @@ def stream_text_translation(
                         "inputTokens": 0,
                         "outputTokens": 0,
                         "costRmb": 0.0,
-                        "model": "local-cache",
+                        "model": cached_dict.get("model") or model_display,
                     },
                 }
                 yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
@@ -1788,7 +1803,7 @@ def stream_text_translation(
             )
 
     def event_generator():
-        # 先发一条 meta 事件，让前端立刻点亮本次命中的本地词库标签 + 自动保护的命令/代码标识
+        # 先发一条 meta 事件，让前端立刻点亮本次命中的本地词库标签 + 自动保护的命令/代码标识 + 实际调用模型
         meta_payload = {
             "type": "meta",
             "direction": direction,
@@ -1796,6 +1811,7 @@ def stream_text_translation(
             "matchedTerms": matched_terms,
             "protectedTokens": protected_tokens,
             "fromCache": False,
+            "model": model_display,
         }
         yield f"data: {json.dumps(meta_payload, ensure_ascii=False)}\n\n"
 
@@ -1866,6 +1882,8 @@ def stream_text_translation(
                         )
                         if existing_cache:
                             existing_cache.translated_text = full_translated
+                            existing_cache.model = model_display
+                            existing_cache.cost_rmb = float(cost_rmb)
                             existing_cache.protected_tokens_json = json.dumps(
                                 protected_tokens, ensure_ascii=False
                             )
@@ -1891,6 +1909,8 @@ def stream_text_translation(
                                     matched_terms_json=json.dumps(
                                         matched_terms, ensure_ascii=False
                                     ),
+                                    model=model_display,
+                                    cost_rmb=float(cost_rmb),
                                     hit_count=1,
                                     created_at=now_str,
                                     last_used_at=datetime.utcnow(),
@@ -1908,7 +1928,7 @@ def stream_text_translation(
                     "inputTokens": in_tokens,
                     "outputTokens": out_tokens,
                     "costRmb": cost_rmb,
-                    "model": model,
+                    "model": model_display,
                 },
             }
             yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n"

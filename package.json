@@ -1,6 +1,6 @@
 {
   "name": "paper-translator-assistant",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "private": true,
   "description": "文献翻译助手 — 面向计算机方向的 macOS 本地学术 PDF 翻译、术语约束与 CCF 2026 精读解析桌面端",
   "main": "dist-electron/main.js",

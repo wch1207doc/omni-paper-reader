@@ -260,6 +260,8 @@ class TextTranslationCacheModel(Base):
     preserve_code = Column(Integer, default=1)
     protected_tokens_json = Column(Text, nullable=True)
     matched_terms_json = Column(Text, nullable=True)
+    model = Column(String(128), nullable=True)
+    cost_rmb = Column(Float, default=0.0)
     hit_count = Column(Integer, default=1)
     created_at = Column(String(64), default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M"))
     last_used_at = Column(DateTime, default=datetime.utcnow, index=True)
@@ -283,6 +285,8 @@ class TextTranslationCacheModel(Base):
             "preserveCode": bool(self.preserve_code),
             "protectedTokens": protected,
             "matchedTerms": matched,
+            "model": self.model or "",
+            "costRmb": round(float(self.cost_rmb or 0.0), 6),
             "hitCount": int(self.hit_count or 1),
             "createdAt": self.created_at,
             "lastUsedAt": (
@@ -611,8 +615,13 @@ def init_db() -> None:
                             f"ALTER TABLE {tbl} ADD COLUMN user_id VARCHAR(64) DEFAULT '{LOCAL_DEFAULT_USER_ID}'"
                         )
                     )
-                if tbl == "text_translation_cache" and tcols and "title" not in tcols:
-                    conn.execute(text("ALTER TABLE text_translation_cache ADD COLUMN title VARCHAR(200)"))
+                if tbl == "text_translation_cache" and tcols:
+                    if "title" not in tcols:
+                        conn.execute(text("ALTER TABLE text_translation_cache ADD COLUMN title VARCHAR(200)"))
+                    if "model" not in tcols:
+                        conn.execute(text("ALTER TABLE text_translation_cache ADD COLUMN model VARCHAR(128)"))
+                    if "cost_rmb" not in tcols:
+                        conn.execute(text("ALTER TABLE text_translation_cache ADD COLUMN cost_rmb FLOAT DEFAULT 0.0"))
 
     with SessionLocal() as db:
         # 确保本地默认账号存在

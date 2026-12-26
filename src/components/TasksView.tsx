@@ -15,6 +15,8 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Coins,
+  Cpu,
   FileText,
   FolderOpen,
   HardDrive,
@@ -386,6 +388,12 @@ export const TasksView: React.FC<TasksViewProps> = ({
                               {task.analysis.ccfRating.rank}
                             </span>
                           )}
+                          {task.translateModel && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium font-mono bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                              <Cpu className="w-3 h-3" />
+                              {task.translateModel}
+                            </span>
+                          )}
                           {isCurrent && (
                             <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-blue-500/15 text-blue-600 dark:text-blue-400">
                               当前打开
@@ -401,7 +409,25 @@ export const TasksView: React.FC<TasksViewProps> = ({
                           <span>{task.pages} 页</span>
                           <span>词库：{task.domain}</span>
                           <span>命中 {task.matchedTerms} 处术语</span>
-                          <span>费用：{task.costEstimate}</span>
+                          <span className="inline-flex items-center gap-1 font-mono text-amber-700 dark:text-amber-300 font-medium">
+                            <Coins className="w-3 h-3" />
+                            {(() => {
+                              const tCost = Number(task.translateCostRmb || 0);
+                              const aCost = Number(task.analysisCostRmb || 0);
+                              const total = tCost + aCost;
+                              if (total > 0) {
+                                return aCost > 0
+                                  ? `合计 ¥${total.toFixed(4)}（译 ¥${tCost.toFixed(4)} + 析 ¥${aCost.toFixed(4)}）`
+                                  : `花费 ¥${tCost.toFixed(4)}`;
+                              }
+                              return `费用：${task.costEstimate || '待估算'}`;
+                            })()}
+                          </span>
+                          {task.analysisModel && task.analysisModel !== task.translateModel && (
+                            <span className="font-mono text-[11px] text-purple-600 dark:text-purple-400">
+                              解析模型：{task.analysisModel}
+                            </span>
+                          )}
                           {task.duration && <span>耗时：{task.duration}</span>}
                         </div>
 
@@ -453,7 +479,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
                           />
                         </div>
                         <div className="flex justify-between text-[11px] text-zinc-400 font-mono">
-                          <span>{task.stage || 'PDFMathTranslate + DeepSeek 并发翻译中'}</span>
+                          <span>{task.stage || `PDFMathTranslate + ${task.translateModel || 'AI 引擎'} 并发翻译中`}</span>
                           <span>{task.progress}%</span>
                         </div>
                       </div>
@@ -532,6 +558,18 @@ export const TasksView: React.FC<TasksViewProps> = ({
                       <span className="px-2 py-0.5 rounded-full text-[11px] bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
                         {item.domain}
                       </span>
+                      {item.model && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium font-mono bg-indigo-500/15 text-indigo-700 dark:text-indigo-300">
+                          <Cpu className="w-3 h-3" />
+                          {item.model}
+                        </span>
+                      )}
+                      {typeof item.costRmb === 'number' && item.costRmb > 0 && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium font-mono bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                          <Coins className="w-3 h-3" />
+                          ¥{item.costRmb < 0.01 ? item.costRmb.toFixed(4) : item.costRmb.toFixed(2)}
+                        </span>
+                      )}
                       {item.hitCount > 1 && (
                         <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
                           已缓存复用 {item.hitCount} 次

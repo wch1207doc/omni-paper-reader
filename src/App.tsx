@@ -792,6 +792,7 @@ export default function App() {
     settings.providerProfiles?.[settings.activeProvider || 'deepseek'];
   const activeApiKey = (activeLlmProfile?.apiKey ?? settings.deepseekApiKey ?? '').trim();
   const activeProviderName = activeLlmProfile?.name || 'DeepSeek';
+  const activeEngineLabel = `${activeProviderName} · ${activeLlmProfile?.model || settings.deepseekModel || 'deepseek-chat'}`;
 
   // 发起真实翻译任务（支持本地缓存秒开复用 + 可选强行重译 + 可选归入指定文件夹）
   const startTranslationForFile = async (
@@ -1328,11 +1329,13 @@ export default function App() {
     try {
       const saved = await api.saveSettings(next);
       setSettings(saved);
+      const savedProf = saved.providerProfiles?.[saved.activeProvider || 'deepseek'];
+      const savedEngine = savedProf ? `${savedProf.name} · ${savedProf.model}` : '当前引擎';
       api
         .fetchCacheStats()
         .then(setCacheStats)
         .catch(() => {});
-      showToast('设置已持久化到本地数据库');
+      showToast(`设置已同步至云端（当前生效引擎：${savedEngine}）`);
       // 保存设置（比如刚填完 API Key）后顺手同步一次 DeepSeek 账户余额
       api
         .fetchDeepSeekBalance()
@@ -1375,8 +1378,8 @@ export default function App() {
   };
 
   const handleTestDeepSeek = async () => {
-    if (!backendOnline) return showToast('本地 Python 后端尚未就绪');
-    showToast('正在测试 DeepSeek API 连通性...');
+    if (!backendOnline) return showToast('后端服务尚未就绪');
+    showToast(`正在测试 ${activeEngineLabel} 连通性...`);
     try {
       const res = await api.testDeepSeek(settings);
       showToast(res.message);
@@ -1470,6 +1473,7 @@ export default function App() {
           <WorkspaceView
             activePdf={activePdf}
             activeTask={activeTask}
+            activeEngineLabel={activeEngineLabel}
             readerMode={readerMode}
             onChangeReaderMode={setReaderMode}
             selectedDomain={selectedDomain}
@@ -1524,6 +1528,7 @@ export default function App() {
             selectedDomain={selectedDomain}
             backendOnline={backendOnline}
             hasApiKey={Boolean(activeApiKey)}
+            activeEngineLabel={activeEngineLabel}
             cacheRetentionDays={settings.cacheRetentionDays ?? 30}
             textHistory={textHistory}
             loadedHistoryItem={loadedTextHistoryItem}
