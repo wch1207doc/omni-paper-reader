@@ -130,23 +130,47 @@ try {
   fs.renameSync(rawExe, targetExe);
 }
 
-// 写入一份简洁的 Windows 使用说明
+// 写入一份简洁的 Windows 使用说明（带 UTF-8 BOM，确保所有版本 Windows 记事本打开中文绝不乱码）
 fs.writeFileSync(
   path.join(appDir, 'Windows使用说明.txt'),
-  [
-    '全能文献阅读工具（Windows 64位便携版）',
-    '========================================',
-    '1. 双击「全能文献阅读工具.exe」即可直接启动，无需安装 Python 或其他依赖。',
-    '2. 首次启动会自动弹出「云端登录/注册」界面，填入你的阿里云域名（例如 https://paper.你的域名.com）',
-    '   与账号密码即可与 Mac、vivo Pad 6 Pro、iPhone 实时同步所有文献、词库与笔记！',
-    '3. 如需在 Windows 本地离线运行，也可在同目录放置 backend/.venv Python 环境。',
-  ].join('\r\n'),
+  '\uFEFF' +
+    [
+      '全能文献阅读工具（Windows 64位便携版）',
+      '========================================',
+      '1. 请先将整个压缩包完整解压到本地文件夹，然后双击「全能文献阅读工具.exe」启动。',
+      '2. 无需安装 Python 或其他依赖，也无需手动填写服务器地址，直接登录账号即可与 Mac、vivo Pad、iPhone 实时同步！',
+      '3. 在文献管理库中点击任意文献，首次会自动缓存到本机并调用 WPS / Adobe / 系统默认阅读器打开，以后再次打开零流量秒开。',
+      '4. 在软件任意页面点击鼠标右键，可快速「刷新最新云端数据」或「打开本机文献缓存文件夹」。',
+    ].join('\r\n'),
   'utf-8'
 );
 
-// 5. 打包成 Windows 便携版 .zip，方便直接传给 Windows 电脑解压使用
-console.log('5/5 压缩生成 Windows 便携版压缩包 (.zip)...');
-execFileSync('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', appDir, outZip], {
+// 5. 使用 Python zipfile 生成严格带 UTF-8 文件名标记位 (bit 11 / 0x0800) 的标准 ZIP：
+// 彻底解决 macOS `ditto` 打包的中文文件名在 Windows 资源管理器解压变成乱码、以及附带 __MACOSX 垃圾目录的问题！
+console.log('5/5 压缩生成 Windows 标准 UTF-8 便携版压缩包 (.zip)...');
+const pyZipScript = `
+import os, sys, zipfile
+app_dir, out_zip = sys.argv[1], sys.argv[2]
+parent_dir = os.path.dirname(app_dir)
+if os.path.exists(out_zip):
+    os.remove(out_zip)
+with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for root, dirs, files in os.walk(app_dir):
+        dirs[:] = [d for d in dirs if d != '__MACOSX']
+        for name in files:
+            if name in ('.DS_Store', 'Thumbs.db'):
+                continue
+            full_path = os.path.join(root, name)
+            rel_path = os.path.relpath(full_path, parent_dir).replace(os.sep, '/')
+            zi = zipfile.ZipInfo.from_file(full_path, arcname=rel_path)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            # 显式标记 UTF-8 编码位 (0x800)，确保 Windows 10/11 资源管理器、WinRAR、7-Zip 解压中文 100% 不乱码
+            if not rel_path.isascii():
+                zi.flag_bits |= 0x800
+            with open(full_path, 'rb') as fp:
+                zf.writestr(zi, fp.read(), compress_type=zipfile.ZIP_DEFLATED)
+`;
+execFileSync('python3', ['-c', pyZipScript, appDir, outZip], {
   stdio: 'inherit',
 });
 
