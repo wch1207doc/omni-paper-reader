@@ -13,7 +13,9 @@ export type NavTab =
   | 'glossary'
   | 'tasks'
   | 'costs'
-  | 'settings';
+  | 'settings'
+  | 'account'
+  | 'more';
 export type TextTranslateDirection = 'auto' | 'en2zh' | 'zh2en';
 // 移除了用处不大的「仅原文」，改为「双语对照 / 仅译文 / 论文解析」三态核心工作视图
 export type ReaderMode = 'bilingual' | 'zh' | 'analysis';
@@ -29,6 +31,35 @@ export type ColorThemeId =
   | 'chrome_graphite';
 export type TermStrategy = 'force' | 'keep_en' | 'first_en';
 export type GlossaryDomain = '通用 CS' | 'NLP & LLM' | 'CV' | 'Systems' | 'Security';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  email: string;
+  role: string;
+  createdAt: string;
+}
+
+export interface SystemInfo {
+  mode: 'local' | 'cloud';
+  appVersion?: string;
+  releaseNotes?: string;
+  downloadUrl?: string;
+  platformDownloads?: {
+    android?: string;
+    mac?: string;
+    win?: string;
+  };
+  requireAuth: boolean;
+  registrationEnabled: boolean;
+  maxUploadMb: number;
+  maxTranslateWorkers: number;
+  queue?: {
+    active: number;
+    queued: number;
+    maxWorkers: number;
+  };
+}
 
 export interface GlossaryTerm {
   id: string;
@@ -216,6 +247,8 @@ export interface AppSettings {
   autoGenerateAnalysis: boolean;
   /** 全局界面基准字号（px）：14 紧凑 / 16 标准 / 18 舒适大号 / 20 超大 */
   uiFontSize: number;
+  /** 深浅色外观模式（全端云同步） */
+  themeMode?: ThemeMode;
   /** Chrome 风格软件主题配色 */
   colorTheme: ColorThemeId;
   /** 本地翻译缓存保留天数（7 / 30 / 90 / 180，0 为永不自动删除） */
@@ -264,13 +297,34 @@ export interface ExportPdfResult {
   reason?: 'missing';
 }
 
+export interface UserDeviceSession {
+  id: string;
+  deviceId: string;
+  deviceName: string;
+  platform: 'macos' | 'windows' | 'android' | 'ios' | 'web' | string;
+  appVersion?: string;
+  ipAddress?: string;
+  isOnline: boolean;
+  isCurrent: boolean;
+  lastActiveAt: string;
+  createdAt?: string;
+}
+
+export interface LocalPaperCacheInfo {
+  dirPath: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
 declare global {
   interface Window {
     scholarflow?: {
+      platform?: string;
       openPdfDialog: () => Promise<OpenedPdfFile | null>;
       getPathForFile: (file: File) => string;
       readPdfByPath: (filePath: string) => Promise<OpenedPdfFile | null>;
       onPdfDroppedPath: (callback: (filePath: string) => void) => () => void;
+      onRequestRefresh?: (callback: () => void) => () => void;
       exportPdfDialog: (sourcePath: string, defaultFileName: string) => Promise<ExportPdfResult>;
       exportMarkdownDialog: (content: string, defaultFileName: string) => Promise<ExportPdfResult>;
       revealPath: (targetPath: string) => Promise<boolean>;
@@ -278,6 +332,20 @@ declare global {
         targetPath: string,
         appPath?: string | null
       ) => Promise<{ ok: boolean; error?: string }>;
+      downloadAndOpenRemote?: (
+        url: string,
+        fileName: string,
+        cacheKey: string,
+        appPath?: string | null
+      ) => Promise<{ ok: boolean; fromCache: boolean; localPath?: string; error?: string }>;
+      getLocalPaperCacheInfo?: () => Promise<LocalPaperCacheInfo>;
+      openLocalPaperCacheDir?: () => Promise<{ ok: boolean; dirPath: string; error?: string }>;
+      clearLocalPaperCache?: () => Promise<{
+        ok: boolean;
+        deletedCount: number;
+        freedBytes: number;
+        dirPath: string;
+      }>;
       listPdfApps: () => Promise<{ name: string; path: string }[]>;
       pickExternalApp: () => Promise<{ name: string; path: string } | null>;
       getTheme: () => Promise<NativeThemeState>;

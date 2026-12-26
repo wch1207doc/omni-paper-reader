@@ -1,0 +1,71 @@
+# docker-compose.yml — 全能文献阅读工具 · 阿里云 2核2G 一键部署编排
+# 教学说明：
+# 1. 默认启用 SQLite WAL 模式（0 MB 额外数据库内存开销），搭配 4GB Swap 与单并发翻译队列，
+#    可在阿里云 2核2G 服务器上稳定服务多用户注册、全端同步与 PDF 翻译。
+# 2. Caddy 自动为你的域名申请并续期免费 Let's Encrypt HTTPS 证书，同时提供 Gzip/Zstd 压缩优化 10Mbps 带宽。
+# 3. 未来升级到 4G+ 内存后，可执行 `docker compose --profile mysql up -d` 无缝启用 MySQL 8。
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: omni-paper-backend
+    restart: unless-stopped
+    environment:
+      LOCAL_SINGLE_USER: "0"
+      APP_SECRET_KEY: "${APP_SECRET_KEY}"
+      MAX_TRANSLATE_WORKERS: "${MAX_TRANSLATE_WORKERS:-1}"
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-25}"
+      JWT_EXPIRE_DAYS: "${JWT_EXPIRE_DAYS:-30}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      FRONTEND_DIST_DIR: "/app/frontend-dist"
+      HF_ENDPOINT: "https://hf-mirror.com"
+    volumes:
+      # 持久化数据库、用户上传 PDF、中文译文与解析报告
+      - ./cloud-data:/app/data
+      # 持久化 pdf2zh 下载的版面识别模型，重启容器无需重复下载
+      - ./cloud-cache:/root/.cache
+      # 挂载构建好的前端静态文件，可直接由宿主机已有 Nginx 反向代理 127.0.0.1:8765
+      - ./dist:/app/frontend-dist:ro
+    ports:
+      # 仅绑定本机回环 8765，绝不与服务器现有 Nginx (80/443) 抢端口
+      - "127.0.0.1:8765:8765"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8765/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # 若服务器尚未运行 Nginx/宝塔，可用 `docker compose --profile caddy up -d` 启用内置 Caddy 自动 HTTPS
+  caddy:
+    image: caddy:2-alpine
+    container_name: omni-paper-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: "${APP_DOMAIN}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./dist:/srv/web:ro
+      - ./cloud-caddy-data:/data
+      - ./cloud-caddy-config:/config
+
+  # 可选 MySQL 8（仅在 4G+ 内存服务器按需启用：docker compose --profile mysql up -d）
+  mysql:
+    image: mysql:8.0
+    container_name: omni-paper-mysql
+    profiles: ["mysql"]
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:-change_me_strong_pwd}"
+      MYSQL_DATABASE: "${MYSQL_DATABASE:-omni_paper}"
+    volumes:
+      - ./cloud-mysql:/var/lib/mysql
+    expose:
+      - "3306"

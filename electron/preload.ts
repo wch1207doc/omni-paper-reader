@@ -28,6 +28,7 @@ export interface ExportPdfResult {
 }
 
 const scholarflowApi = {
+  platform: process.platform,
   openPdfDialog: (): Promise<OpenedPdfFile | null> => ipcRenderer.invoke('dialog:openPdf'),
   // Electron 32+ 移除了 File.path，官方推荐用 webUtils.getPathForFile 获取拖入文件的真实磁盘路径
   getPathForFile: (file: File): string => webUtils.getPathForFile(file),
@@ -37,6 +38,11 @@ const scholarflowApi = {
     const listener = (_event: Electron.IpcRendererEvent, filePath: string) => callback(filePath);
     ipcRenderer.on('pdf:droppedPath', listener);
     return () => ipcRenderer.removeListener('pdf:droppedPath', listener);
+  },
+  onRequestRefresh: (callback: () => void) => {
+    const listener = () => callback();
+    ipcRenderer.on('app:requestRefresh', listener);
+    return () => ipcRenderer.removeListener('app:requestRefresh', listener);
   },
   exportPdfDialog: (sourcePath: string, defaultFileName: string): Promise<ExportPdfResult> =>
     ipcRenderer.invoke('dialog:exportPdf', sourcePath, defaultFileName),
@@ -49,6 +55,23 @@ const scholarflowApi = {
     appPath?: string | null
   ): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('shell:openPath', targetPath, appPath),
+  downloadAndOpenRemote: (
+    url: string,
+    fileName: string,
+    cacheKey: string,
+    appPath?: string | null
+  ): Promise<{ ok: boolean; fromCache: boolean; localPath?: string; error?: string }> =>
+    ipcRenderer.invoke('shell:downloadAndOpenRemote', url, fileName, cacheKey, appPath),
+  getLocalPaperCacheInfo: (): Promise<{ dirPath: string; fileCount: number; totalBytes: number }> =>
+    ipcRenderer.invoke('shell:getLocalPaperCacheInfo'),
+  openLocalPaperCacheDir: (): Promise<{ ok: boolean; dirPath: string; error?: string }> =>
+    ipcRenderer.invoke('shell:openLocalPaperCacheDir'),
+  clearLocalPaperCache: (): Promise<{
+    ok: boolean;
+    deletedCount: number;
+    freedBytes: number;
+    dirPath: string;
+  }> => ipcRenderer.invoke('shell:clearLocalPaperCache'),
   listPdfApps: (): Promise<{ name: string; path: string }[]> =>
     ipcRenderer.invoke('shell:listPdfApps'),
   pickExternalApp: (): Promise<{ name: string; path: string } | null> =>

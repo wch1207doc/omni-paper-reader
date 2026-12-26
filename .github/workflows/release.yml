@@ -1,0 +1,90 @@
+# .github/workflows/release.yml — 全平台自动打包发布流水线
+#
+# 使用方式：
+#   1. 更新 package.json 中的 version（例如 1.1.0）；
+#   2. 执行 git tag v1.1.0 && git push origin v1.1.0；
+#   3. GitHub Actions 会自动在云端同时编译 Windows 便携版 (.zip)、macOS Apple Silicon 版 (.zip)
+#      与 Android vivo Pad 平板版 (.apk)，并自动挂载到 GitHub Releases 供五端一键下载升级！
+name: Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Portable
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run pack:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/win-x64/*.zip
+
+  build-macos:
+    name: macOS Apple Silicon
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run pack:mac
+      - run: ditto -c -k --sequesterRsrc --keepParent "release/mac-arm64/全能文献阅读工具.app" "release/mac-arm64/全能文献阅读工具-mac-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: release/mac-arm64/*.zip
+
+  build-android:
+    name: Android Tablet & Phone APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - run: npm ci
+      - run: npx vite build && npx cap sync android
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - run: |
+          mkdir -p release/android
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release/android/全能文献阅读工具-vivoPad.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release/android/*.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

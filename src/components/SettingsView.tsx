@@ -7,29 +7,42 @@
  *    通过动态修改 HTML 根节点的 font-size（14 / 16 / 18 / 20px），利用 Tailwind 的 rem 单位
  *    让全软件所有界面的文字和控件同步缩放，不需要逐个组件硬编码改字号。
  */
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Check,
+  Cloud,
   Database,
   FolderOpen,
   HardDrive,
   KeyRound,
   Layers,
+  Loader2,
+  LogOut,
   Monitor,
   Moon,
   Palette,
+  RefreshCw,
   Sun,
   Trash2,
   Type,
+  UserCog,
 } from 'lucide-react';
 import {
   AppSettings,
+  AuthUser,
   CacheStats,
   ColorThemeId,
   LlmProviderId,
   LlmProviderProfile,
+  LocalPaperCacheInfo,
   ThemeMode,
 } from '../types';
+import {
+  clearMobilePaperCache,
+  getMobilePaperCacheInfo,
+  isNativeCapacitor,
+} from '../utils/nativeBridge';
+import { APP_VERSION, hasNewerVersion } from '../version';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -41,6 +54,13 @@ interface SettingsViewProps {
   onChangeTheme: (mode: ThemeMode) => void;
   cacheStats: CacheStats | null;
   onCleanupCache: (opts: { clearAllText?: boolean; cleanExpiredPdf?: boolean }) => Promise<void>;
+  serverMode: 'local' | 'cloud';
+  currentUser: AuthUser | null;
+  latestServerVersion?: string;
+  checkingUpdate?: boolean;
+  onCheckUpdate: () => Promise<void>;
+  onRequestLogout: () => void;
+  onOpenAccountPage: () => void;
 }
 
 const FONT_SIZE_OPTIONS = [
@@ -170,11 +190,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onChangeTheme,
   cacheStats,
   onCleanupCache,
+  serverMode,
+  currentUser,
+  latestServerVersion,
+  checkingUpdate = false,
+  onCheckUpdate,
+  onRequestLogout,
+  onOpenAccountPage,
 }) => {
   const [cleaning, setCleaning] = useState(false);
+  const updateAvailable = hasNewerVersion(latestServerVersion, APP_VERSION);
 
   const updateField = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    onChangeSettings({ ...settings, [key]: value });
+    const next = { ...settings, [key]: value };
+    onChangeSettings(next);
+    // 主题配色、全局字号等个人外观偏好修改后立刻自动同步到云端，避免忘记点右上角保存
+    if (key === 'colorTheme' || key === 'uiFontSize' || key === 'cacheRetentionDays') {
+      onSaveSettings(next);
+    }
   };
 
   const activeProviderId: LlmProviderId = settings.activeProvider || 'deepseek';
@@ -208,6 +241,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     onChangeSettings(nextSettings);
   };
 
+  const [localPaperCache, setLocalPaperCache] = useState<LocalPaperCacheInfo | null>(null);
+  const [clearingLocalPdf, setClearingLocalPdf] = useState(false);
+
+  const refreshLocalPaperCache = async () => {
+    if (window.scholarflow?.getLocalPaperCacheInfo) {
+      const info = await window.scholarflow.getLocalPaperCacheInfo().catch(() => null);
+      if (info) setLocalPaperCache(info);
+    } else if (isNativeCapacitor()) {
+      const info = await getMobilePaperCacheInfo().catch(() => null);
+      if (info) setLocalPaperCache(info);
+    }
+  };
+
+  useEffect(() => {
+    refreshLocalPaperCache();
+  }, []);
+
+  const handleClearLocalPaperCache = async () => {
+    if (
+      !window.confirm(
+        '确定要清理本机已下载的 PDF 缓存副本吗？\n云端文献、译文与费用记录不会受任何影响，下次打开时会重新从云端缓存一份。'
+      )
+    ) {
+      return;
+    }
+    setClearingLocalPdf(true);
+    try {
+      if (window.scholarflow?.clearLocalPaperCache) {
+        await window.scholarflow.clearLocalPaperCache();
+      } else if (isNativeCapacitor()) {
+        await clearMobilePaperCache();
+      }
+      await refreshLocalPaperCache();
+    } finally {
+      setClearingLocalPdf(false);
+    }
+  };
+
   const runCleanup = async (opts: { clearAllText?: boolean; cleanExpiredPdf?: boolean }) => {
     setCleaning(true);
     try {
@@ -230,8 +301,102 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </button>
       </header>
 
-      <div className="flex-1 overflow-y-auto p-6">
-        <div className="max-w-5xl grid grid-cols-1 lg:grid-cols-2 gap-6 text-sm">
+      <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+        <div className="max-w-5xl grid grid-cols-1 lg:grid-cols-2 gap-5 sm:gap-6 text-sm">
+          {/* 卡片 0：个人账号云同步与版本更新检查（Mac / Windows / vivo Pad / iPhone / Web 五端完全一致） */}
+          <section className="lg:col-span-2 p-5 sm:p-6 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                  <Cloud className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                  <span>个人账号与版本更新</span>
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-500/15 text-blue-700 dark:text-blue-300">
+                    全端云同步
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  个人外观配色、字号、深浅色、API Key、词库与文献均自动实时同步至所有设备
+                </p>
+              </div>
+
+              {serverMode === 'cloud' && currentUser && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    onClick={onOpenAccountPage}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-blue-200 dark:border-blue-800/60 bg-blue-500/10 hover:bg-blue-500/15 text-blue-700 dark:text-blue-300 text-xs font-medium"
+                  >
+                    <UserCog className="w-3.5 h-3.5" />
+                    <span>进入个人账号页</span>
+                  </button>
+                  <button
+                    onClick={onRequestLogout}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-500/10 hover:bg-red-500/15 text-red-600 dark:text-red-400 text-xs font-medium"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>更换 / 退出账号</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* 已登录的个人账号详细信息展示条 */}
+            {serverMode === 'cloud' && currentUser && (
+              <div className="p-3.5 rounded-2xl bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/80 dark:border-zinc-700/70 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-blue-600 text-white font-bold text-base flex items-center justify-center shrink-0">
+                    {(currentUser.username || 'U').slice(0, 1).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
+                      <span>{currentUser.username}</span>
+                      {currentUser.createdAt && (
+                        <span className="text-[11px] font-normal text-zinc-400">
+                          注册于 {currentUser.createdAt}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
+                      绑定邮箱：{currentUser.email || '未绑定'}
+                    </div>
+                  </div>
+                </div>
+                <span className="text-[11px] px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium">
+                  所有个人设置已开启云同步
+                </span>
+              </div>
+            )}
+
+            {/* 软件版本与主动检查更新条 */}
+            <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 flex-wrap text-xs">
+                <span className="text-zinc-500 dark:text-zinc-400">当前客户端版本：</span>
+                <span className="px-2.5 py-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                  v{APP_VERSION}
+                </span>
+                {updateAvailable && latestServerVersion ? (
+                  <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium">
+                    发现新版本 v{latestServerVersion}
+                  </span>
+                ) : (
+                  <span className="text-zinc-400">每次启动自动静默检测更新</span>
+                )}
+              </div>
+
+              <button
+                disabled={checkingUpdate}
+                onClick={onCheckUpdate}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-100 text-xs font-medium disabled:opacity-60 transition-colors"
+              >
+                {checkingUpdate ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                <span>{checkingUpdate ? '检查中...' : '检查更新'}</span>
+              </button>
+            </div>
+          </section>
+
           {/* 卡片 1：多厂商 AI 翻译与解析引擎配置（DeepSeek / 通义千问 / 豆包 / 智谱 / Kimi / OpenAI / 自定义） */}
           <section className="p-6 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200/90 dark:border-zinc-800 shadow-sm space-y-4">
             <div className="flex items-center justify-between gap-2">
@@ -569,7 +734,54 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
 
-            {/* 子区块 A：本地存储位置卡片（可直接点击在 Finder 中打开查看） */}
+            {/* 子区块 A：本机文献秒开缓存（直达本地文件夹，由用户自主决定删不删，减轻服务器重复下载压力） */}
+            {localPaperCache && (
+              <div className="p-4 rounded-xl bg-emerald-500/8 dark:bg-emerald-500/10 border border-emerald-500/30 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-emerald-800 dark:text-emerald-200 inline-flex items-center gap-1.5">
+                    <FolderOpen className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                    本机已缓存的云端文献（打开过一次自动存本机，再次打开零流量秒开）
+                  </span>
+                  <span className="text-xs font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                    {localPaperCache.fileCount} 个文件 · {formatBytes(localPaperCache.totalBytes)}
+                  </span>
+                </div>
+                <div
+                  className="text-[11px] font-mono text-zinc-600 dark:text-zinc-400 truncate"
+                  title={localPaperCache.dirPath}
+                >
+                  存储位置：{localPaperCache.dirPath}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                    你可随时直达本地文件夹自行查看/删除单篇副本，删除本机副本绝不影响云端文献
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {window.scholarflow?.openLocalPaperCacheDir && (
+                      <button
+                        type="button"
+                        onClick={() => window.scholarflow?.openLocalPaperCacheDir?.()}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium shadow-sm transition-colors"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>直达本地缓存文件夹</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={clearingLocalPdf || localPaperCache.fileCount === 0}
+                      onClick={handleClearLocalPaperCache}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:bg-red-50 dark:hover:bg-red-900/20 text-xs font-medium text-zinc-700 dark:text-zinc-200 disabled:opacity-50 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-red-500" />
+                      <span>{clearingLocalPdf ? '清理中...' : '清空本机副本'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 子区块 A2：云端/服务端存储统计卡片 */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/80 dark:border-zinc-700/70 space-y-2">
                 <div className="flex items-center justify-between gap-2">

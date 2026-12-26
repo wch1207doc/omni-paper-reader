@@ -7,32 +7,43 @@
  * 2. 渲染进程 (src/ 里的 React)：负责绘制界面，出于安全考虑不能直接读写本地文件系统。
  * 两者通过 ipcMain.handle / ipcRenderer.invoke 异步通信（类似前后端发请求）。
  */
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, shell } from 'electron';
 import { ChildProcess, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
+import * as http from 'http';
+import * as https from 'https';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 
 let mainWindow: BrowserWindow | null = null;
 let backendProcess: ChildProcess | null = null;
 
+const isMac = process.platform === 'darwin';
+const isWin = process.platform === 'win32';
+
+/** 获取指定后端目录下的 Python 虚拟环境可执行文件路径（兼容 macOS 与 Windows） */
+function getVenvPythonPath(backendDir: string): string {
+  return isWin
+    ? path.join(backendDir, '.venv', 'Scripts', 'python.exe')
+    : path.join(backendDir, '.venv', 'bin', 'python');
+}
+
 /**
  * 自动拉起本地 Python FastAPI 后端（Sidecar 模式）：
  * 按优先级查找后端目录，确保无论是在项目里 `npm run dev`，
- * 还是把打包好的 ScholarFlow.app 拖到「应用程序 (/Applications)」里双击打开，都能准确找到 Python 环境。
+ * 还是打包后的 macOS .app / Windows .exe 双击打开，都能准确找到 Python 环境。
+ * （Windows 仅连接云端服务器时无需安装本地 Python，跳过拉起即可直接登录云端！）
  */
 function resolveBackendDir(): string | null {
   const candidates = [
     path.join(process.resourcesPath, 'backend'),
     path.resolve(__dirname, '..', 'backend'),
+    path.join(path.dirname(app.getPath('exe')), 'backend'),
     path.join(app.getPath('documents'), 'paper-translator-assistant', 'backend'),
     path.join(app.getPath('documents'), 'scholarflow', 'backend'),
   ];
   for (const dir of candidates) {
-    if (
-      fs.existsSync(path.join(dir, '.venv', 'bin', 'python')) &&
-      fs.existsSync(path.join(dir, 'main.py'))
-    ) {
+    if (fs.existsSync(getVenvPythonPath(dir)) && fs.existsSync(path.join(dir, 'main.py'))) {
       return dir;
     }
   }
@@ -42,16 +53,17 @@ function resolveBackendDir(): string | null {
 function startPythonBackend() {
   const backendDir = resolveBackendDir();
   if (!backendDir) {
-    console.warn('[ScholarFlow] 未找到 Python 后端虚拟环境，跳过自动拉起');
+    console.warn('[OmniPaper] 未找到本地 Python 后端虚拟环境，跳过自动拉起（可直接使用云端同步模式）');
     return;
   }
 
-  const pythonBin = path.join(backendDir, '.venv', 'bin', 'python');
+  const pythonBin = getVenvPythonPath(backendDir);
   const mainScript = path.join(backendDir, 'main.py');
 
   backendProcess = spawn(pythonBin, [mainScript], {
     cwd: backendDir,
     stdio: 'pipe',
+    windowsHide: true,
   });
 
   backendProcess.stdout?.on('data', (chunk) => {
@@ -74,18 +86,24 @@ function stopPythonBackend() {
 }
 
 function createWindow() {
+  const winIconPath = path.join(__dirname, '..', 'build', isWin ? 'icon.ico' : 'icon.png');
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
-    minWidth: 1040,
+    minWidth: 1024,
     minHeight: 680,
     title: '全能文献阅读工具',
-    // hiddenInset 隐藏默认灰色标题栏，但保留左上角 macOS 红黄绿交通灯按钮，让 UI 融为一体
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 16, y: 17 },
-    // macOS 原生毛玻璃材质（类似 Finder / 备忘录左侧栏效果）
-    vibrancy: 'sidebar',
-    visualEffectState: 'active',
+    autoHideMenuBar: isWin,
+    ...(fs.existsSync(winIconPath) ? { icon: winIconPath } : {}),
+    // macOS 保留红黄绿交通灯 + 毛玻璃侧栏；Windows 使用清爽原生标题栏
+    ...(isMac
+      ? {
+          titleBarStyle: 'hiddenInset' as const,
+          trafficLightPosition: { x: 16, y: 17 },
+          vibrancy: 'sidebar' as const,
+          visualEffectState: 'active' as const,
+        }
+      : {}),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#18181b' : '#f5f5f7',
     webPreferences: {
       // preload 脚本在渲染进程加载前注入，是主进程与 React 之间唯一的安全桥梁
@@ -94,6 +112,53 @@ function createWindow() {
       nodeIntegration: false, // 禁止渲染进程直接使用 Node.js，符合官方安全最佳实践
       sandbox: false,
     },
+  });
+
+  if (isWin) {
+    mainWindow.setMenuBarVisibility(false);
+  }
+
+  // 所有外部链接（版本更新下载页等）统一交由系统默认浏览器打开，Mac 与 Windows 行为完全一致
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  // 电脑端鼠标右键菜单：支持在任意页面右键「🔄 刷新最新云端数据」与「📂 打开本机文献缓存」，同时保留输入框标准复制粘贴
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    const template: Electron.MenuItemConstructorOptions[] = [];
+    if (params.isEditable) {
+      template.push(
+        { label: '剪切', role: 'cut' },
+        { label: '复制', role: 'copy' },
+        { label: '粘贴', role: 'paste' },
+        { label: '全选', role: 'selectAll' },
+        { type: 'separator' }
+      );
+    } else if (params.selectionText && params.selectionText.trim().length > 0) {
+      template.push({ label: '复制选中文字', role: 'copy' }, { type: 'separator' });
+    }
+    template.push(
+      {
+        label: '刷新最新云端数据',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('app:requestRefresh');
+          }
+        },
+      },
+      {
+        label: '打开本机文献缓存文件夹',
+        click: () => {
+          const cacheDir = getLocalPaperCacheDir();
+          shell.openPath(cacheDir);
+        },
+      }
+    );
+    const menu = Menu.buildFromTemplate(template);
+    menu.popup({ window: mainWindow || undefined });
   });
 
   // 开发模式加载 Vite 热更新服务；打包后的生产模式加载本地 dist/index.html
@@ -212,35 +277,275 @@ ipcMain.handle('shell:revealPath', async (_event, targetPath: string) => {
   return false;
 });
 
-// IPC 接口 4.5：调用 macOS 系统默认或用户指定的关联应用（如预览 / WPS / Adobe Acrobat）直接打开文件
-ipcMain.handle(
-  'shell:openPath',
-  async (_event, targetPath: string, appPath?: string | null) => {
-    if (!targetPath || !fs.existsSync(targetPath)) {
-      return { ok: false, error: '本地文件不存在或已被移动' };
+/** 获取本机文献缓存目录（Mac / Windows 桌面端下载云端文献后自动缓存一份，再次打开 0 流量秒开） */
+function getLocalPaperCacheDir(): string {
+  const dir = path.join(app.getPath('userData'), 'paper-cache');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+/** 清理文件名中的非法路径字符，防止 Windows 路径报错 */
+function sanitizeLocalFileName(raw: string, fallbackExt = '.pdf'): string {
+  const ext = path.extname(raw || '') || fallbackExt;
+  const base = path
+    .basename(raw || 'paper', path.extname(raw || ''))
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 72);
+  return `${base || 'paper'}${ext}`;
+}
+
+/** 调用系统默认应用或用户指定的本地阅读器（WPS / Adobe / 预览）打开本地磁盘文件 */
+async function openLocalFileWithApp(
+  targetPath: string,
+  appPath?: string | null
+): Promise<{ ok: boolean; error?: string }> {
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return { ok: false, error: '本地文件不存在或已被移动' };
+  }
+  if (appPath && appPath.trim()) {
+    const chosen = appPath.trim();
+    if (isWin) {
+      try {
+        const child = spawn(chosen, [targetPath], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.unref();
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message || '无法使用所选程序打开该文件' };
+      }
     }
-    // 如果用户指定了某个具体应用（例如 WPS Office / Adobe Acrobat / 预览），用 macOS `open -a` 精准打开
-    if (appPath && appPath.trim()) {
-      return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
-        execFile('open', ['-a', appPath.trim(), targetPath], (err) => {
-          if (err) {
-            resolve({ ok: false, error: err.message || '无法使用所选应用打开该文件' });
-          } else {
-            resolve({ ok: true });
+    return await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      execFile('open', ['-a', chosen, targetPath], (err) => {
+        if (err) {
+          resolve({ ok: false, error: err.message || '无法使用所选应用打开该文件' });
+        } else {
+          resolve({ ok: true });
+        }
+      });
+    });
+  }
+  const errMsg = await shell.openPath(targetPath);
+  if (errMsg) {
+    return { ok: false, error: errMsg };
+  }
+  return { ok: true };
+}
+
+/** 使用 Node 原生流式下载云端文件到本地磁盘（支持重定向，先写 .tmp 完成后原子改名，绝不损坏缓存） */
+function downloadRemoteFile(urlStr: string, destPath: string, redirectsLeft = 5): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const mod = urlStr.startsWith('https:') ? https : http;
+    const req = mod.get(urlStr, { timeout: 120000 }, (res) => {
+      const code = res.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(code) && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, urlStr).toString();
+        downloadRemoteFile(nextUrl, destPath, redirectsLeft - 1).then(resolve, reject);
+        return;
+      }
+      if (code < 200 || code >= 300) {
+        res.resume();
+        reject(new Error(`服务器返回 HTTP ${code}`));
+        return;
+      }
+
+      const tmpPath = `${destPath}.downloading`;
+      const out = fs.createWriteStream(tmpPath);
+      res.pipe(out);
+
+      out.on('finish', () => {
+        out.close(() => {
+          try {
+            if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+            fs.renameSync(tmpPath, destPath);
+            resolve();
+          } catch (err) {
+            try {
+              fs.unlinkSync(tmpPath);
+            } catch {
+              // ignore
+            }
+            reject(err);
           }
         });
       });
-    }
-    const errMsg = await shell.openPath(targetPath);
-    if (errMsg) {
-      return { ok: false, error: errMsg };
-    }
-    return { ok: true };
+
+      const fail = (err: Error) => {
+        out.close(() => {
+          try {
+            fs.unlinkSync(tmpPath);
+          } catch {
+            // ignore
+          }
+          reject(err);
+        });
+      };
+      res.on('error', fail);
+      out.on('error', fail);
+    });
+
+    req.on('timeout', () => {
+      req.destroy(new Error('下载超时，请检查网络连接'));
+    });
+    req.on('error', reject);
+  });
+}
+
+// IPC 接口 4.5：调用系统默认或用户指定的关联应用（macOS 预览/WPS/Adobe 或 Windows WPS/Adobe/Edge）直接打开文件
+ipcMain.handle(
+  'shell:openPath',
+  async (_event, targetPath: string, appPath?: string | null) => {
+    return openLocalFileWithApp(targetPath, appPath);
   }
 );
 
-// IPC 接口 4.6：自动扫描 macOS 本机已安装的常见 PDF 阅读器（预览、WPS、Adobe Acrobat、Zotero、浏览器等）
+// IPC 接口 4.55：云端文献本机缓存优先打开（若本机已有缓存直接秒开 0 服务器负载；首次自动下载落盘并用本机阅读器打开，彻底告别浏览器卡顿）
+ipcMain.handle(
+  'shell:downloadAndOpenRemote',
+  async (
+    _event,
+    url: string,
+    fileName: string,
+    cacheKey: string,
+    appPath?: string | null
+  ) => {
+    try {
+      const cacheDir = getLocalPaperCacheDir();
+      const ext = path.extname(fileName || '') || '.pdf';
+      const safeName = sanitizeLocalFileName(fileName, ext);
+      const base = safeName.slice(0, safeName.length - ext.length);
+      const cleanKey = (cacheKey || 'doc').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+      const cachedPath = path.join(cacheDir, `${base}__${cleanKey}${ext}`);
+
+      let fromCache = false;
+      if (fs.existsSync(cachedPath) && fs.statSync(cachedPath).size > 256) {
+        fromCache = true;
+      } else {
+        await downloadRemoteFile(url, cachedPath);
+      }
+
+      const openRes = await openLocalFileWithApp(cachedPath, appPath);
+      if (!openRes.ok) {
+        return { ok: false, fromCache, localPath: cachedPath, error: openRes.error };
+      }
+      return { ok: true, fromCache, localPath: cachedPath };
+    } catch (err) {
+      return {
+        ok: false,
+        fromCache: false,
+        error: (err as Error).message || '下载或打开云端文献失败',
+      };
+    }
+  }
+);
+
+// IPC 接口 4.56：获取本机已缓存的云端 PDF 数量与占用空间
+ipcMain.handle('shell:getLocalPaperCacheInfo', async () => {
+  const dirPath = getLocalPaperCacheDir();
+  let fileCount = 0;
+  let totalBytes = 0;
+  try {
+    for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!ent.isFile() || ent.name.endsWith('.downloading')) continue;
+      const st = fs.statSync(path.join(dirPath, ent.name));
+      fileCount += 1;
+      totalBytes += st.size;
+    }
+  } catch {
+    // ignore
+  }
+  return { dirPath, fileCount, totalBytes };
+});
+
+// IPC 接口 4.57：直达打开本机文献缓存文件夹（Finder / Windows 资源管理器），方便用户自行决定保留或删除
+ipcMain.handle('shell:openLocalPaperCacheDir', async () => {
+  const dirPath = getLocalPaperCacheDir();
+  const errMsg = await shell.openPath(dirPath);
+  return { ok: !errMsg, dirPath, error: errMsg || undefined };
+});
+
+// IPC 接口 4.58：一键清空本机文献 PDF 缓存（仅删除本机副本，不影响云端文献）
+ipcMain.handle('shell:clearLocalPaperCache', async () => {
+  const dirPath = getLocalPaperCacheDir();
+  let deletedCount = 0;
+  let freedBytes = 0;
+  try {
+    for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (!ent.isFile()) continue;
+      const full = path.join(dirPath, ent.name);
+      try {
+        freedBytes += fs.statSync(full).size;
+        fs.unlinkSync(full);
+        deletedCount += 1;
+      } catch {
+        // ignore locked files
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { ok: true, deletedCount, freedBytes, dirPath };
+});
+
+// IPC 接口 4.6：自动扫描本机已安装的常见 PDF 阅读器（同时兼容 macOS 与 Windows）
 ipcMain.handle('shell:listPdfApps', async () => {
+  if (isWin) {
+    const pf = process.env['ProgramFiles'] || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localApp = process.env['LOCALAPPDATA'] || '';
+    const winCandidates: { name: string; paths: string[] }[] = [
+      {
+        name: 'WPS Office',
+        paths: [
+          path.join(localApp, 'Kingsoft', 'WPS Office', 'ksolaunch.exe'),
+          path.join(pf, 'Kingsoft', 'WPS Office', 'ksolaunch.exe'),
+          path.join(pf86, 'Kingsoft', 'WPS Office', 'ksolaunch.exe'),
+        ],
+      },
+      {
+        name: 'Adobe Acrobat',
+        paths: [
+          path.join(pf, 'Adobe', 'Acrobat DC', 'Acrobat', 'Acrobat.exe'),
+          path.join(pf86, 'Adobe', 'Acrobat Reader DC', 'Reader', 'AcroRd32.exe'),
+        ],
+      },
+      {
+        name: 'Microsoft Edge',
+        paths: [
+          path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        ],
+      },
+      {
+        name: 'Google Chrome',
+        paths: [
+          path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        ],
+      },
+      {
+        name: 'Zotero',
+        paths: [
+          path.join(pf, 'Zotero', 'zotero.exe'),
+          path.join(pf86, 'Zotero', 'zotero.exe'),
+        ],
+      },
+    ];
+    const results: { name: string; path: string }[] = [];
+    for (const item of winCandidates) {
+      const hit = item.paths.find((p) => p && fs.existsSync(p));
+      if (hit) results.push({ name: item.name, path: hit });
+    }
+    return results;
+  }
+
   const knownRules: { match: RegExp; label?: string; priority: number }[] = [
     { match: /^Preview\.app$/i, label: '预览 (Preview)', priority: 1 },
     { match: /wps/i, label: 'WPS Office', priority: 2 },
@@ -310,19 +615,21 @@ ipcMain.handle('shell:listPdfApps', async () => {
   return found.map(({ name, path: appPath }) => ({ name, path: appPath }));
 });
 
-// IPC 接口 4.7：弹出原生应用选择器，允许用户手动指定任意 macOS `.app` 作为打开方式
+// IPC 接口 4.7：弹出原生应用选择器，允许用户手动指定任意 macOS `.app` 或 Windows `.exe` 作为打开方式
 ipcMain.handle('dialog:pickApp', async () => {
   if (!mainWindow) return null;
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '选择用于打开 PDF 的应用程序',
-    defaultPath: '/Applications',
+    defaultPath: isWin ? process.env['ProgramFiles'] || 'C:\\Program Files' : '/Applications',
     properties: ['openFile'],
-    filters: [{ name: 'macOS 应用程序', extensions: ['app'] }],
+    filters: isWin
+      ? [{ name: 'Windows 应用程序', extensions: ['exe'] }]
+      : [{ name: 'macOS 应用程序', extensions: ['app'] }],
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const appPath = result.filePaths[0];
   return {
-    name: path.basename(appPath).replace(/\.app$/i, ''),
+    name: path.basename(appPath).replace(/\.(app|exe)$/i, ''),
     path: appPath,
   };
 });
@@ -375,10 +682,14 @@ ipcMain.handle(
   }
 );
 
-app.setName('文献翻译助手');
+app.setName('全能文献阅读工具');
 
 app.whenReady().then(() => {
-  startPythonBackend();
+  // 全端统一架构：Mac 与 Windows 桌面端均默认直连云端服务，不再在本机搞特殊自动拉起本地 Python 后端
+  // （仅当开发者显式设置 OMNI_LOCAL_BACKEND=1 调试本机后端时才拉起）
+  if (process.env.OMNI_LOCAL_BACKEND === '1') {
+    startPythonBackend();
+  }
   createWindow();
 
   app.on('activate', () => {

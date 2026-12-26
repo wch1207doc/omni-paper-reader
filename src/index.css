@@ -179,12 +179,34 @@
   #root {
     height: 100%;
     overflow: hidden;
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
     background-color: var(--app-canvas);
     @apply text-zinc-900 dark:text-zinc-100;
   }
+}
+
+/* iPhone 17 Pro Max 灵动岛与底部手势条安全区工具类 */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* 移动端横向胶囊滑动条隐藏滚动条 */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 .app-canvas {

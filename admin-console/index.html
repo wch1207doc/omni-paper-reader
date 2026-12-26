@@ -1,0 +1,1045 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>全能文献服务器控制台</title>
+  <style>
+    :root {
+      --bg: #f3f6fb;
+      --panel: #ffffff;
+      --sidebar: rgba(255, 255, 255, 0.86);
+      --border: rgba(15, 23, 42, 0.1);
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.12);
+      --orange: #f97316;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --danger: #dc2626;
+      --code-bg: #f8fafc;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111318;
+        --panel: #181b22;
+        --sidebar: rgba(24, 27, 34, 0.88);
+        --border: rgba(255, 255, 255, 0.1);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #3b82f6;
+        --accent-soft: rgba(59, 130, 246, 0.2);
+        --code-bg: #0f1218;
+      }
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      background: var(--bg); color: var(--text); font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+    }
+    .app { display: flex; height: 100vh; width: 100vw; }
+    .sidebar {
+      width: 230px; flex-shrink: 0; background: var(--sidebar);
+      border-right: 1px solid var(--border); display: flex; flex-direction: column;
+      backdrop-filter: blur(20px); user-select: none;
+    }
+    .drag-bar { height: 46px; -webkit-app-region: drag; flex-shrink: 0; }
+    .brand { padding: 0 16px 16px; display: flex; align-items: center; gap: 10px; }
+    .brand-img { width: 38px; height: 38px; border-radius: 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.2); flex-shrink: 0; }
+    .brand h1 { font-size: 14px; font-weight: 700; line-height: 1.25; }
+    .brand p { font-size: 11px; color: var(--orange); font-weight: 600; }
+    nav { flex: 1; padding: 4px 10px; display: flex; flex-direction: column; gap: 4px; }
+    .nav-btn {
+      border: none; background: transparent; color: var(--text); text-align: left;
+      padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 500;
+      cursor: pointer; display: flex; align-items: center; justify-content: space-between;
+      transition: background 0.15s;
+    }
+    .nav-btn:hover { background: var(--border); }
+    .nav-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+    .side-footer { padding: 12px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+    .status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 99px; margin-right: 6px; background: var(--muted); }
+    .status-dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(22,163,74,0.6); }
+    .status-dot.err { background: var(--danger); }
+
+    .main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .topbar {
+      height: 54px; flex-shrink: 0; padding: 0 22px; display: flex; align-items: center;
+      justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border);
+      background: var(--panel); -webkit-app-region: drag;
+    }
+    .topbar-left { display: flex; align-items: center; gap: 10px; }
+    .topbar h2 { font-size: 15px; font-weight: 700; }
+    .topbar-actions { display: flex; align-items: center; gap: 10px; -webkit-app-region: no-drag; }
+    .content { flex: 1; overflow-y: auto; padding: 18px 22px; }
+
+    .btn {
+      border: 1px solid var(--border); background: var(--panel); color: var(--text);
+      padding: 7px 13px; border-radius: 9px; font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: all 0.15s; white-space: nowrap;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { opacity: 0.92; }
+    .btn-success { background: var(--ok); border-color: var(--ok); color: #fff; }
+    .btn-danger { background: rgba(220,38,38,0.1); border-color: rgba(220,38,38,0.3); color: var(--danger); }
+    .btn-danger:hover { background: var(--danger); color: #fff; }
+    .btn-sm { padding: 4px 9px; font-size: 11px; border-radius: 7px; }
+
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+      padding: 16px 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.04);
+    }
+    .stat-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+    .stat-val { font-size: 26px; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .stat-sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+    .meter { height: 7px; border-radius: 99px; background: var(--border); overflow: hidden; margin-top: 8px; }
+    .meter-fill { height: 100%; border-radius: 99px; background: var(--accent); transition: width 0.3s; }
+    .meter-fill.warn { background: var(--warn); }
+    .meter-fill.danger { background: var(--danger); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+    th { font-size: 11px; color: var(--muted); font-weight: 600; background: var(--code-bg); position: sticky; top: 0; z-index: 2; white-space: nowrap; }
+    tr:hover td { background: rgba(37,99,235,0.04); }
+    .table-wrap { overflow: auto; max-height: calc(100vh - 200px); border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+      border-radius: 99px; font-size: 11px; font-weight: 600;
+    }
+    .badge-ok { background: rgba(22,163,74,0.14); color: var(--ok); }
+    .badge-admin { background: rgba(249,115,22,0.15); color: var(--orange); }
+    .badge-muted { background: var(--border); color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .input, textarea, select {
+      width: 100%; padding: 8px 11px; border-radius: 9px; border: 1px solid var(--border);
+      background: var(--code-bg); color: var(--text); font-size: 13px; outline: none;
+    }
+    .input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 5px; color: var(--muted); }
+
+    .db-layout { display: grid; grid-template-columns: 225px 1fr; gap: 14px; height: calc(100vh - 108px); }
+    .db-list { overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .db-item {
+      border: 1px solid var(--border); background: var(--panel); color: var(--text);
+      padding: 10px 12px; border-radius: 11px; cursor: pointer; text-align: left;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .db-item.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+    /* 通用模态编辑弹窗 */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 100; background: rgba(0,0,0,0.5);
+      backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center; padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: 100%; max-width: 580px; max-height: 85vh; display: flex; flex-direction: column;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 18px;
+      box-shadow: 0 24px 60px rgba(0,0,0,0.35); overflow: hidden;
+    }
+    .modal-head {
+      padding: 15px 20px; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .modal-body { padding: 18px 20px; overflow-y: auto; flex: 1; }
+    .modal-foot {
+      padding: 13px 20px; border-top: 1px solid var(--border);
+      display: flex; justify-content: flex-end; gap: 10px; background: var(--code-bg);
+    }
+
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 999;
+      background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 11px;
+      font-size: 12px; font-weight: 500; box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+      display: none;
+    }
+    .pill-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="drag-bar"></div>
+      <div class="brand">
+        <img src="./admin-icon.png" alt="控制台" class="brand-img" />
+        <div>
+          <h1>服务器控制台</h1>
+          <p>Mac 站长全权管理</p>
+        </div>
+      </div>
+      <nav>
+        <button class="nav-btn active" data-tab="overview"><span>📊 实时仪表盘</span><span id="nav-online" class="badge badge-ok">0 在线</span></button>
+        <button class="nav-btn" data-tab="users"><span>👥 账号增删改查</span><span id="nav-users" class="badge badge-muted">0</span></button>
+        <button class="nav-btn" data-tab="tables"><span>🗄️ 数据表增删改查</span></button>
+        <button class="nav-btn" data-tab="logs"><span>📝 用户与错误日志</span><span id="nav-errors" class="badge badge-muted">0</span></button>
+        <button class="nav-btn" data-tab="config"><span>🚀 版本发布与设置</span></button>
+        <button class="nav-btn" data-tab="conn"><span>🔐 控制台密钥设置</span></button>
+      </nav>
+      <div class="side-footer">
+        <div><span id="conn-dot" class="status-dot"></span><span id="conn-text">未连接</span></div>
+        <div id="conn-url" class="mono" style="margin-top:4px;overflow:hidden;text-overflow:ellipsis;">https://aipczzcc.asia</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 id="page-title">实时仪表盘</h2>
+          <span id="server-time" class="mono" style="font-size:11px;color:var(--muted);"></span>
+        </div>
+        <div class="topbar-actions">
+          <label class="pill-toggle">
+            <input type="checkbox" id="auto-refresh" checked />
+            每 5 秒自动刷新
+          </label>
+          <button class="btn btn-primary" id="btn-refresh">立即刷新</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <!-- Tab 1: 实时仪表盘 -->
+        <section id="tab-overview">
+          <div class="grid-4">
+            <div class="card">
+              <div class="stat-label">当前精准在线（退出即离线 · 90秒心跳）</div>
+              <div class="stat-val" id="stat-online" style="color:var(--ok);">0</div>
+              <div class="stat-sub" id="stat-total-users">在线设备：0 台 · 总注册：0</div>
+            </div>
+            <div class="card">
+              <div class="stat-label">云端文献总数</div>
+              <div class="stat-val" id="stat-papers">0</div>
+              <div class="stat-sub" id="stat-queue">翻译队列：0 进行中 / 0 排队</div>
+            </div>
+            <div class="card">
+              <div class="stat-label">词库与文本快译</div>
+              <div class="stat-val" id="stat-glossary">0</div>
+              <div class="stat-sub" id="stat-text-cache">文本缓存：0 条</div>
+            </div>
+            <div class="card">
+              <div class="stat-label">当前发布客户端版本</div>
+              <div class="stat-val mono" id="stat-version" style="color:var(--accent);">v0.1</div>
+              <div class="stat-sub" id="stat-reg-status">公网开放注册：开启</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div style="font-weight:700;margin-bottom:12px;">阿里云服务器硬件状态（2核2G）</div>
+              <div style="margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;font-size:12px;"><span>CPU 占用</span><span class="mono" id="m-cpu">0%</span></div>
+                <div class="meter"><div id="bar-cpu" class="meter-fill" style="width:0%"></div></div>
+              </div>
+              <div style="margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;font-size:12px;"><span>物理内存</span><span class="mono" id="m-mem">0 / 0 MB</span></div>
+                <div class="meter"><div id="bar-mem" class="meter-fill" style="width:0%"></div></div>
+              </div>
+              <div style="margin-bottom:12px;">
+                <div style="display:flex;justify-content:space-between;font-size:12px;"><span>Swap 交换分区</span><span class="mono" id="m-swap">0 / 0 MB</span></div>
+                <div class="meter"><div id="bar-swap" class="meter-fill" style="width:0%"></div></div>
+              </div>
+              <div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;"><span>系统磁盘</span><span class="mono" id="m-disk">0 / 0 GB</span></div>
+                <div class="meter"><div id="bar-disk" class="meter-fill" style="width:0%"></div></div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div style="font-weight:700;margin-bottom:12px;">当前在线用户与登录设备（支持远程踢下线）</div>
+              <div id="online-list" style="display:flex;flex-direction:column;gap:8px;max-height:220px;overflow-y:auto;">
+                <div style="color:var(--muted);font-size:12px;">暂无在线用户</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: 账号增删改查 -->
+        <section id="tab-users" style="display:none;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:10px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:260px;">
+              <input class="input" id="user-search" placeholder="按用户名或邮箱搜索..." style="max-width:320px;" />
+              <span id="user-summary" style="color:var(--muted);font-size:12px;"></span>
+            </div>
+            <button class="btn btn-primary" id="btn-add-user">＋ 新建用户账号</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>状态</th>
+                  <th>用户名</th>
+                  <th>邮箱</th>
+                  <th>角色</th>
+                  <th>当前登录设备</th>
+                  <th>文献</th>
+                  <th>词库</th>
+                  <th>累计花费</th>
+                  <th>最近活跃</th>
+                  <th>注册时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Tab 3: 数据库全表增删改查 -->
+        <section id="tab-tables" style="display:none;">
+          <div class="db-layout">
+            <div class="card" style="padding:12px;display:flex;flex-direction:column;">
+              <div style="font-weight:700;margin-bottom:10px;font-size:12px;color:var(--muted);">数据库表（支持增删改查）</div>
+              <div id="db-table-list" class="db-list"></div>
+            </div>
+            <div class="card" style="padding:14px;display:flex;flex-direction:column;min-width:0;overflow:hidden;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <strong id="cur-table-name" class="mono">请选择左侧数据表</strong>
+                  <span id="cur-table-meta" style="font-size:11px;color:var(--muted);"></span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <input class="input" id="db-search" placeholder="表内关键词搜索..." style="width:180px;padding:5px 9px;font-size:12px;" />
+                  <button class="btn btn-sm btn-primary" id="btn-db-add">＋ 新增记录</button>
+                  <button class="btn btn-sm" id="btn-prev-page">上一页</button>
+                  <button class="btn btn-sm" id="btn-next-page">下一页</button>
+                </div>
+              </div>
+              <div class="table-wrap" style="flex:1;max-height:none;">
+                <table id="db-data-table">
+                  <thead id="db-thead"></thead>
+                  <tbody id="db-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 3.5: 用户与错误日志 -->
+        <section id="tab-logs" style="display:none;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <select id="log-level" style="width:120px;">
+                <option value="">全部级别</option>
+                <option value="ERROR">仅看 ERROR</option>
+                <option value="WARN">仅看 WARN</option>
+                <option value="INFO">仅看 INFO</option>
+              </select>
+              <select id="log-cat" style="width:130px;">
+                <option value="">全部模块</option>
+                <option value="translate">文献翻译</option>
+                <option value="analysis">论文解析</option>
+                <option value="text_translate">文本快译</option>
+                <option value="auth">登录认证</option>
+                <option value="system">系统服务</option>
+              </select>
+              <input class="input" id="log-search" placeholder="按用户名 / 关键词 / 任务ID 搜索..." style="width:240px;" />
+              <span id="log-summary" style="color:var(--muted);font-size:12px;"></span>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-sm" id="btn-clear-info-logs">仅清 INFO 日志</button>
+              <button class="btn btn-sm btn-danger" id="btn-clear-all-logs">清空全部日志</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>级别</th>
+                  <th>模块</th>
+                  <th>用户</th>
+                  <th>摘要</th>
+                  <th>详情</th>
+                </tr>
+              </thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Tab 4: 版本发布与服务配置 -->
+        <section id="tab-config" style="display:none;">
+          <div class="card" style="max-width:680px;">
+            <div style="font-weight:700;font-size:15px;margin-bottom:6px;">在线发布客户端新版本与全局策略</div>
+            <p style="font-size:12px;color:var(--muted);margin-bottom:16px;">
+              修改下方版本号并点击「保存并立即发布」后，Mac / Windows / vivo Pad / iPhone / Web 五端下次启动或点击「检查更新」将立刻收到升级提示。
+            </p>
+            <div class="field">
+              <label>最新客户端版本号（例如 0.1、0.2、1.0）</label>
+              <input class="input mono" id="cfg-version" placeholder="0.1" />
+            </div>
+            <div class="field">
+              <label>版本更新日志（展示在客户端更新弹窗内）</label>
+              <textarea rows="4" id="cfg-notes" placeholder="填写本次更新内容..."></textarea>
+            </div>
+            <div class="field">
+              <label>新版本安装包下载地址（GitHub Releases 或自建直链）</label>
+              <input class="input mono" id="cfg-url" placeholder="https://github.com/wch1207doc/omni-paper-reader/releases" />
+            </div>
+            <div class="grid-2" style="margin-bottom:14px;">
+              <div class="field" style="margin-bottom:0;">
+                <label>单篇 PDF 上传大小上限（MB）</label>
+                <input class="input mono" type="number" min="1" max="200" id="cfg-max-mb" />
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label>PDF 并发翻译路数（1~8，热生效）</label>
+                <input class="input mono" type="number" min="1" max="8" id="cfg-workers" />
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:14px;">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text);font-size:13px;">
+                <input type="checkbox" id="cfg-reg" style="width:16px;height:16px;" />
+                允许公网开放新用户注册
+              </label>
+            </div>
+            <button class="btn btn-primary" id="btn-save-cfg">保存并立即生效</button>
+          </div>
+        </section>
+
+        <!-- Tab 5: 控制台连接密钥 -->
+        <section id="tab-conn" style="display:none;">
+          <div class="card" style="max-width:580px;">
+            <div style="font-weight:700;font-size:15px;margin-bottom:6px;">阿里云控制台连接配置（仅存你本机 Mac）</div>
+            <p style="font-size:12px;color:var(--muted);margin-bottom:16px;">
+              配置保存在 <span class="mono">~/.omni-paper-admin.json</span>（权限 600），绝不会上传到 GitHub 或暴露给普通客户端。
+            </p>
+            <div class="field">
+              <label>云端服务器地址</label>
+              <input class="input mono" id="conn-input-url" placeholder="https://aipczzcc.asia" />
+            </div>
+            <div class="field">
+              <label>管理员密钥（ADMIN_SECRET_TOKEN）</label>
+              <input class="input mono" type="password" id="conn-input-token" placeholder="输入服务器管理员密钥" />
+            </div>
+            <button class="btn btn-primary" id="btn-save-conn">保存并重新连接</button>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- 通用增删改查模态弹窗（新建/编辑用户、新增/编辑数据表记录） -->
+  <div id="crud-modal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong id="modal-title" style="font-size:14px;">编辑</strong>
+        <button class="btn btn-sm" id="modal-close">✕</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-foot">
+        <button class="btn" id="modal-cancel">取消</button>
+        <button class="btn btn-primary" id="modal-submit">保存提交</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      serverUrl: 'https://aipczzcc.asia',
+      adminToken: '',
+      tab: 'overview',
+      users: [],
+      tables: [],
+      curTable: '',
+      curPrimaryKey: 'id',
+      curColumns: [],
+      curRows: [],
+      dbSearch: '',
+      offset: 0,
+      limit: 50,
+      totalRows: 0,
+      modalOnSubmit: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    let toastTimer = null;
+    function toast(msg) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3200);
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+    }
+
+    function openModal(title, bodyHtml, onSubmit) {
+      $('modal-title').textContent = title;
+      $('modal-body').innerHTML = bodyHtml;
+      state.modalOnSubmit = onSubmit;
+      $('crud-modal').classList.add('open');
+    }
+    function closeModal() {
+      $('crud-modal').classList.remove('open');
+      state.modalOnSubmit = null;
+    }
+    $('modal-close').onclick = closeModal;
+    $('modal-cancel').onclick = closeModal;
+    $('crud-modal').onclick = (e) => { if (e.target === $('crud-modal')) closeModal(); };
+    $('modal-submit').onclick = async () => {
+      if (!state.modalOnSubmit) return;
+      try {
+        await state.modalOnSubmit();
+      } catch (e) {
+        toast('操作失败：' + e.message);
+      }
+    };
+
+    async function api(path, opts = {}) {
+      const res = await fetch(`${state.serverUrl}${path}`, {
+        ...opts,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Token': state.adminToken,
+          ...(opts.headers || {}),
+        },
+      });
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try { const d = await res.json(); if (d.detail) msg = d.detail; } catch {}
+        throw new Error(msg);
+      }
+      return res.json();
+    }
+
+    function setMeter(id, pct) {
+      const el = $(id);
+      const v = Math.min(100, Math.max(0, Number(pct) || 0));
+      el.style.width = v + '%';
+      el.className = 'meter-fill' + (v >= 85 ? ' danger' : v >= 65 ? ' warn' : '');
+    }
+
+    async function loadOverview() {
+      const data = await api('/api/admin/overview');
+      $('conn-dot').className = 'status-dot ok';
+      $('conn-text').textContent = '已安全连接';
+      $('server-time').textContent = `服务器时间 ${data.metrics.serverTime}`;
+      $('stat-online').textContent = data.onlineCount;
+      $('nav-online').textContent = `${data.onlineCount}人/${data.onlineDeviceCount || 0}端`;
+      $('stat-total-users').textContent = `在线设备：${data.onlineDeviceCount || 0} 台 · 总注册用户：${data.counts.users}`;
+      $('nav-users').textContent = data.counts.users;
+      const errCnt = Number(data.counts.errorLogs || 0);
+      $('nav-errors').textContent = errCnt > 0 ? `${errCnt} 错误` : '0';
+      $('nav-errors').className = errCnt > 0 ? 'badge' : 'badge badge-muted';
+      if (errCnt > 0) {
+        $('nav-errors').style.background = 'rgba(220,38,38,0.16)';
+        $('nav-errors').style.color = 'var(--danger)';
+      } else {
+        $('nav-errors').style.background = '';
+        $('nav-errors').style.color = '';
+      }
+      $('stat-papers').textContent = data.counts.papers;
+      $('stat-queue').textContent = `翻译队列：${data.queue.active} 进行中 / ${data.queue.queued} 排队（上限 ${data.maxTranslateWorkers}）`;
+      $('stat-glossary').textContent = data.counts.glossary;
+      $('stat-text-cache').textContent = `文本快译缓存：${data.counts.textCache} 条 · 文件夹：${data.counts.folders} 个`;
+      $('stat-version').textContent = `v${data.config.appVersion}`;
+      $('stat-reg-status').textContent = `公网开放注册：${data.config.registrationEnabled ? '开启' : '已关闭'} · 上传上限 ${data.config.maxUploadMb}MB`;
+
+      $('m-cpu').textContent = `${data.metrics.cpuPercent}% (${data.metrics.cpuCores} 核)`;
+      setMeter('bar-cpu', data.metrics.cpuPercent);
+      $('m-mem').textContent = `${data.metrics.memUsedMb} / ${data.metrics.memTotalMb} MB (${data.metrics.memPercent}%)`;
+      setMeter('bar-mem', data.metrics.memPercent);
+      $('m-swap').textContent = `${data.metrics.swapUsedMb} / ${data.metrics.swapTotalMb} MB (${data.metrics.swapPercent}%)`;
+      setMeter('bar-swap', data.metrics.swapPercent);
+      $('m-disk').textContent = `${data.metrics.diskUsedGb} / ${data.metrics.diskTotalGb} GB (${data.metrics.diskPercent}%)`;
+      setMeter('bar-disk', data.metrics.diskPercent);
+
+      function platEmoji(p) {
+        if (p === 'macos') return '💻';
+        if (p === 'windows') return '🪟';
+        if (p === 'android') return '📱';
+        if (p === 'ios') return '📲';
+        return '🌐';
+      }
+
+      const ol = $('online-list');
+      if (!data.onlineUsers || data.onlineUsers.length === 0) {
+        ol.innerHTML = '<div style="color:var(--muted);font-size:12px;">当前暂无在线用户（退出登录立刻离线）</div>';
+      } else {
+        ol.innerHTML = data.onlineUsers.map((u) => {
+          const devs = (u.devices || []).map((d) => `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:6px;padding:5px 8px;border-radius:8px;background:var(--panel);border:1px solid var(--border);font-size:11px;">
+              <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                <span>${platEmoji(d.platform)}</span>
+                <strong>${esc(d.deviceName)}</strong>
+                <span class="mono" style="color:var(--muted);margin-left:4px;">${d.appVersion ? 'v' + esc(d.appVersion) + ' · ' : ''}${esc(d.ipAddress || '')}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                <span class="mono" style="color:var(--muted);">${esc((d.lastActiveAt || '').slice(11))}</span>
+                <button class="btn btn-sm btn-danger" style="padding:2px 6px;font-size:10px;" onclick="kickSession('${esc(d.id)}','${esc(u.username)}','${esc(d.deviceName)}')">踢下线</button>
+              </div>
+            </div>
+          `).join('');
+          return `
+            <div style="padding:9px 11px;border-radius:11px;background:var(--code-bg);border:1px solid var(--border);">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <div>
+                  <span class="status-dot ok"></span><strong>${esc(u.username)}</strong>
+                  <span style="color:var(--muted);margin-left:6px;font-size:11px;">${esc(u.email)}</span>
+                </div>
+                <span class="badge badge-ok">${u.deviceCount || 1} 台在线</span>
+              </div>
+              ${devs}
+            </div>
+          `;
+        }).join('');
+      }
+
+      if (state.tab !== 'config') {
+        $('cfg-version').value = data.config.appVersion || '0.21';
+        $('cfg-notes').value = data.config.releaseNotes || '';
+        $('cfg-url').value = data.config.downloadUrl || '';
+        $('cfg-max-mb').value = data.config.maxUploadMb || 25;
+        $('cfg-workers').value = data.config.maxTranslateWorkers || data.maxTranslateWorkers || 2;
+        $('cfg-reg').checked = Boolean(data.config.registrationEnabled);
+      }
+    }
+
+    window.kickSession = async (sid, uname, devName) => {
+      if (!confirm(`确定强制下线用户「${uname}」的设备「${devName}」吗？`)) return;
+      try {
+        await api(`/api/admin/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' });
+        toast(`已强制下线 ${uname} 的 ${devName}`);
+        await Promise.all([loadOverview(), state.tab === 'users' ? loadUsers() : Promise.resolve()]);
+      } catch (e) { toast('下线失败：' + e.message); }
+    };
+
+    // ==================== 账号增删改查 ====================
+    function renderUsers() {
+      const q = ($('user-search').value || '').trim().toLowerCase();
+      const rows = state.users.filter((u) =>
+        !q || u.username.toLowerCase().includes(q) || (u.email || '').toLowerCase().includes(q)
+      );
+      $('user-summary').textContent = `共 ${rows.length} 位用户`;
+      $('users-tbody').innerHTML = rows.map((u) => {
+        const devBadges = (u.devices && u.devices.length > 0)
+          ? u.devices.map((d) => {
+              const icon = d.platform === 'macos' ? '💻' : d.platform === 'windows' ? '🪟' : d.platform === 'android' ? '📱' : d.platform === 'ios' ? '📲' : '🌐';
+              const cls = d.isOnline ? 'badge badge-ok' : 'badge badge-muted';
+              return `<span class="${cls}" style="margin:2px 4px 2px 0;display:inline-flex;align-items:center;gap:4px;" title="IP: ${esc(d.ipAddress || '-')} | 活跃: ${esc(d.lastActiveAt || '-')}">${icon} ${esc(d.deviceName)}${d.isOnline ? '·在线' : '·待机'} <a href="#" onclick="event.preventDefault();kickSession('${esc(d.id)}','${esc(u.username)}','${esc(d.deviceName)}')" style="color:inherit;text-decoration:none;opacity:0.7;margin-left:2px;" title="踢下线">✕</a></span>`;
+            }).join('')
+          : '<span style="color:var(--muted);font-size:11px;">未登录任何设备</span>';
+        return `
+        <tr>
+          <td>${u.isOnline ? `<span class="badge badge-ok">● 在线 (${u.onlineDeviceCount || 1})</span>` : '<span class="badge badge-muted">离线</span>'}</td>
+          <td><strong>${esc(u.username)}</strong></td>
+          <td class="mono">${esc(u.email)}</td>
+          <td>${u.role === 'admin' ? '<span class="badge badge-admin">管理员</span>' : '<span class="badge badge-muted">普通用户</span>'}</td>
+          <td style="max-width:260px;">${devBadges}</td>
+          <td class="mono">${u.paperCount}</td>
+          <td class="mono">${u.glossaryCount}</td>
+          <td class="mono">¥${Number(u.totalCostRmb || 0).toFixed(4)}</td>
+          <td class="mono" style="color:var(--muted);">${esc(u.lastSeen)}</td>
+          <td class="mono" style="color:var(--muted);">${esc(u.createdAt)}</td>
+          <td style="white-space:nowrap;">
+            <button class="btn btn-sm" onclick="editUser('${esc(u.id)}')">编辑</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteUser('${esc(u.id)}','${esc(u.username)}')">删除</button>
+          </td>
+        </tr>
+      `;
+      }).join('');
+    }
+
+    async function loadUsers() {
+      state.users = await api('/api/admin/users');
+      renderUsers();
+    }
+
+    $('btn-add-user').addEventListener('click', () => {
+      openModal(
+        '新建云端用户账号',
+        `
+          <div class="field"><label>用户名（2~32位）*</label><input class="input" id="f-u-name" placeholder="例如 zhangsan" /></div>
+          <div class="field"><label>邮箱（必填）*</label><input class="input" type="email" id="f-u-email" placeholder="name@example.com" /></div>
+          <div class="field"><label>初始密码（至少 6 位）*</label><input class="input" type="password" id="f-u-pwd" placeholder="至少 6 位" /></div>
+          <div class="field"><label>角色</label>
+            <select id="f-u-role"><option value="user">普通用户 (user)</option><option value="admin">管理员 (admin)</option></select>
+          </div>
+        `,
+        async () => {
+          const username = $('f-u-name').value.trim();
+          const email = $('f-u-email').value.trim();
+          const password = $('f-u-pwd').value;
+          const role = $('f-u-role').value;
+          await api('/api/admin/users', {
+            method: 'POST',
+            body: JSON.stringify({ username, email, password, role }),
+          });
+          closeModal();
+          toast(`已创建用户「${username}」`);
+          await Promise.all([loadUsers(), loadOverview()]);
+        }
+      );
+    });
+
+    window.editUser = (uid) => {
+      const u = state.users.find((x) => x.id === uid);
+      if (!u) return;
+      openModal(
+        `编辑账号：${u.username}`,
+        `
+          <div class="field"><label>用户名</label><input class="input" id="f-eu-name" value="${esc(u.username)}" /></div>
+          <div class="field"><label>绑定邮箱</label><input class="input" type="email" id="f-eu-email" value="${esc(u.email)}" /></div>
+          <div class="field"><label>角色</label>
+            <select id="f-eu-role">
+              <option value="user" ${u.role !== 'admin' ? 'selected' : ''}>普通用户 (user)</option>
+              <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>管理员 (admin)</option>
+            </select>
+          </div>
+          <div class="field"><label>重置密码（留空则保持原密码不变）</label><input class="input" type="password" id="f-eu-pwd" placeholder="如需重置请输入至少 6 位新密码" /></div>
+        `,
+        async () => {
+          const payload = {
+            username: $('f-eu-name').value.trim(),
+            email: $('f-eu-email').value.trim(),
+            role: $('f-eu-role').value,
+          };
+          const newPassword = $('f-eu-pwd').value.trim();
+          if (newPassword) payload.newPassword = newPassword;
+          await api(`/api/admin/users/${uid}`, {
+            method: 'PATCH',
+            body: JSON.stringify(payload),
+          });
+          closeModal();
+          toast(`已更新账号「${payload.username}」`);
+          await Promise.all([loadUsers(), loadOverview()]);
+        }
+      );
+    };
+
+    window.deleteUser = async (uid, uname) => {
+      if (!confirm(`二次确认：确定要永久删除用户「${uname}」吗？\n其云端全部文献、译文 PDF、词库与配置将被彻底清空，不可恢复！`)) return;
+      try {
+        await api(`/api/admin/users/${uid}`, { method: 'DELETE' });
+        toast(`已永久删除用户「${uname}」`);
+        await Promise.all([loadUsers(), loadOverview()]);
+      } catch (e) { toast('删除失败：' + e.message); }
+    };
+
+    // ==================== 数据库全表增删改查 ====================
+    async function loadTables() {
+      state.tables = await api('/api/admin/tables');
+      $('db-table-list').innerHTML = state.tables.map((t) => `
+        <button class="db-item ${state.curTable === t.name ? 'active' : ''}" onclick="selectTable('${esc(t.name)}')">
+          <span class="mono">${esc(t.name)}</span>
+          <span class="badge badge-muted mono">${t.rowCount}</span>
+        </button>
+      `).join('');
+      if (!state.curTable && state.tables.length > 0) {
+        await selectTable(state.tables[0].name);
+      } else if (state.curTable) {
+        await fetchTablePage();
+      }
+    }
+
+    window.selectTable = async (name) => {
+      state.curTable = name;
+      state.offset = 0;
+      state.dbSearch = '';
+      $('db-search').value = '';
+      await loadTables();
+    };
+
+    async function fetchTablePage() {
+      if (!state.curTable) return;
+      const qs = new URLSearchParams({
+        limit: String(state.limit),
+        offset: String(state.offset),
+        q: state.dbSearch,
+      });
+      const d = await api(`/api/admin/tables/${state.curTable}?${qs.toString()}`);
+      state.totalRows = d.total;
+      state.curPrimaryKey = d.primaryKey || 'id';
+      state.curColumns = d.columns || [];
+      state.curRows = d.rows || [];
+
+      $('cur-table-name').textContent = `${d.table} (主键: ${state.curPrimaryKey})`;
+      $('cur-table-meta').textContent = `共 ${d.total} 行 · 当前 ${d.total ? d.offset + 1 : 0}~${Math.min(d.total, d.offset + d.rows.length)}`;
+      $('db-thead').innerHTML =
+        '<tr><th>操作</th>' +
+        d.columns.map((c) => `<th class="mono">${esc(c)}</th>`).join('') +
+        '</tr>';
+      $('db-tbody').innerHTML = d.rows.length === 0
+        ? `<tr><td colspan="${d.columns.length + 1}" style="text-align:center;color:var(--muted);padding:28px;">暂无匹配记录</td></tr>`
+        : d.rows.map((item, idx) => `
+            <tr>
+              <td style="white-space:nowrap;">
+                <button class="btn btn-sm" onclick="editTableRow(${idx})">修改</button>
+                <button class="btn btn-sm btn-danger" onclick="deleteTableRow(${idx})">删除</button>
+              </td>
+              ${d.columns.map((c) => `<td class="mono" style="max-width:260px;word-break:break-all;">${esc(item.display[c])}</td>`).join('')}
+            </tr>
+          `).join('');
+    }
+
+    function buildRowFormFields(columns, pkCol, rawObj, isEdit) {
+      return columns.map((col) => {
+        const val = rawObj ? (rawObj[col] ?? '') : '';
+        const strVal = String(val);
+        const isPk = col === pkCol;
+        const useTextarea = strVal.length > 80 || /json|note|text|prompt|value/i.test(col);
+        const hint = isPk
+          ? (isEdit ? '（主键，不可修改）' : '（主键，留空自动生成）')
+          : (/password/i.test(col) ? '（留着脱敏值不动则不改；输入明文会自动加密）' : '');
+        return `
+          <div class="field">
+            <label class="mono">${esc(col)} <span style="font-weight:400;opacity:0.75;">${hint}</span></label>
+            ${
+              useTextarea
+                ? `<textarea rows="3" class="mono" data-col="${esc(col)}" ${isEdit && isPk ? 'disabled' : ''}>${esc(strVal)}</textarea>`
+                : `<input class="input mono" data-col="${esc(col)}" value="${esc(strVal)}" ${isEdit && isPk ? 'disabled' : ''} />`
+            }
+          </div>
+        `;
+      }).join('');
+    }
+
+    function collectRowFormValues() {
+      const values = {};
+      document.querySelectorAll('#modal-body [data-col]').forEach((el) => {
+        if (el.disabled) return;
+        values[el.dataset.col] = el.value;
+      });
+      return values;
+    }
+
+    $('btn-db-add').addEventListener('click', () => {
+      if (!state.curTable || state.curColumns.length === 0) return toast('请先选择左侧数据表');
+      openModal(
+        `新增记录 → ${state.curTable}`,
+        buildRowFormFields(state.curColumns, state.curPrimaryKey, null, false),
+        async () => {
+          const values = collectRowFormValues();
+          await api(`/api/admin/tables/${state.curTable}/rows`, {
+            method: 'POST',
+            body: JSON.stringify({ values }),
+          });
+          closeModal();
+          toast(`已向 ${state.curTable} 新增 1 条记录`);
+          await loadTables();
+        }
+      );
+    });
+
+    window.editTableRow = (idx) => {
+      const item = state.curRows[idx];
+      if (!item) return;
+      const pkVal = String(item._pk ?? '');
+      openModal(
+        `修改记录 → ${state.curTable} [${pkVal}]`,
+        buildRowFormFields(state.curColumns, state.curPrimaryKey, item.raw, true),
+        async () => {
+          const values = collectRowFormValues();
+          await api(`/api/admin/tables/${state.curTable}/rows/${encodeURIComponent(pkVal)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ values }),
+          });
+          closeModal();
+          toast(`已更新 ${state.curTable} 记录 [${pkVal}]`);
+          await fetchTablePage();
+        }
+      );
+    };
+
+    window.deleteTableRow = async (idx) => {
+      const item = state.curRows[idx];
+      if (!item) return;
+      const pkVal = String(item._pk ?? '');
+      if (!confirm(`二次确认：确定要从表「${state.curTable}」中永久删除主键为 [${pkVal}] 的这条记录吗？`)) return;
+      try {
+        await api(`/api/admin/tables/${state.curTable}/rows/${encodeURIComponent(pkVal)}`, {
+          method: 'DELETE',
+        });
+        toast(`已删除记录 [${pkVal}]`);
+        await loadTables();
+        await loadOverview();
+      } catch (e) { toast('删除失败：' + e.message); }
+    };
+
+    // ==================== 用户与系统错误日志 ====================
+    let cachedLogs = [];
+    async function loadLogs() {
+      const qs = new URLSearchParams({
+        level: $('log-level').value,
+        category: $('log-cat').value,
+        q: ($('log-search').value || '').trim(),
+        limit: '150',
+      });
+      const d = await api(`/api/admin/logs?${qs.toString()}`);
+      cachedLogs = d.logs || [];
+      $('log-summary').textContent = `共 ${d.total} 条日志`;
+      $('logs-tbody').innerHTML = cachedLogs.length === 0
+        ? '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:28px;">暂无匹配日志</td></tr>'
+        : cachedLogs.map((l, idx) => {
+            const lvStyle = l.level === 'ERROR'
+              ? 'background:rgba(220,38,38,0.15);color:var(--danger);'
+              : l.level === 'WARN'
+                ? 'background:rgba(217,119,6,0.16);color:var(--warn);'
+                : 'background:var(--border);color:var(--muted);';
+            return `
+              <tr>
+                <td class="mono" style="white-space:nowrap;color:var(--muted);">${esc(l.createdAt)}</td>
+                <td><span class="badge mono" style="${lvStyle}">${esc(l.level)}</span></td>
+                <td class="mono">${esc(l.category)}</td>
+                <td>${esc(l.username || l.userId || '-')}</td>
+                <td style="max-width:420px;word-break:break-word;">${esc(l.summary)}</td>
+                <td style="white-space:nowrap;">
+                  ${l.detail ? `<button class="btn btn-sm" onclick="viewLogDetail(${idx})">查看堆栈</button>` : '<span style="color:var(--muted);">-</span>'}
+                </td>
+              </tr>
+            `;
+          }).join('');
+    }
+
+    window.viewLogDetail = (idx) => {
+      const l = cachedLogs[idx];
+      if (!l) return;
+      openModal(
+        `[${l.level}] ${l.category} · ${l.createdAt}`,
+        `
+          <div style="margin-bottom:10px;font-weight:600;">${esc(l.summary)}</div>
+          <div style="font-size:11px;color:var(--muted);margin-bottom:10px;" class="mono">
+            用户: ${esc(l.username || l.userId || '系统')} | 任务ID: ${esc(l.taskId || '-')}
+          </div>
+          <pre class="mono" style="white-space:pre-wrap;word-break:break-all;background:var(--code-bg);border:1px solid var(--border);border-radius:10px;padding:12px;font-size:11px;max-height:55vh;overflow:auto;">${esc(l.detail)}</pre>
+        `,
+        async () => { closeModal(); }
+      );
+    };
+
+    $('log-level').addEventListener('change', loadLogs);
+    $('log-cat').addEventListener('change', loadLogs);
+    let logSearchTimer = null;
+    $('log-search').addEventListener('input', () => {
+      clearTimeout(logSearchTimer);
+      logSearchTimer = setTimeout(loadLogs, 250);
+    });
+    $('btn-clear-info-logs').addEventListener('click', async () => {
+      if (!confirm('确认清理所有 INFO 正常日志？（将保留 WARN 与 ERROR 错误日志）')) return;
+      const r = await api('/api/admin/logs?level=INFO', { method: 'DELETE' });
+      toast(`已清理 ${r.deleted} 条 INFO 日志`);
+      await Promise.all([loadLogs(), loadOverview()]);
+    });
+    $('btn-clear-all-logs').addEventListener('click', async () => {
+      if (!confirm('二次确认：确定要清空全部历史日志吗？')) return;
+      const r = await api('/api/admin/logs', { method: 'DELETE' });
+      toast(`已清空 ${r.deleted} 条日志`);
+      await Promise.all([loadLogs(), loadOverview()]);
+    });
+
+    // ==================== 导航与刷新 ====================
+    const TITLES = {
+      overview: '实时仪表盘',
+      users: '账号增删改查',
+      tables: '数据表增删改查',
+      logs: '用户与错误日志',
+      config: '版本发布与服务配置',
+      conn: '控制台密钥设置',
+    };
+
+    async function refreshActiveTab(silent = false) {
+      if (!state.adminToken) {
+        $('conn-dot').className = 'status-dot err';
+        $('conn-text').textContent = '请先填密钥';
+        return;
+      }
+      try {
+        await loadOverview();
+        if (state.tab === 'users') await loadUsers();
+        if (state.tab === 'tables') await loadTables();
+        if (state.tab === 'logs') await loadLogs();
+      } catch (e) {
+        $('conn-dot').className = 'status-dot err';
+        $('conn-text').textContent = '连接失败';
+        if (!silent) toast('拉取数据失败：' + e.message);
+      }
+    }
+
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const tab = btn.dataset.tab;
+        state.tab = tab;
+        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        Object.keys(TITLES).forEach((k) => { $(`tab-${k}`).style.display = k === tab ? 'block' : 'none'; });
+        $('page-title').textContent = TITLES[tab];
+        if (tab !== 'conn') await refreshActiveTab();
+      });
+    });
+
+    $('btn-refresh').addEventListener('click', () => refreshActiveTab(false));
+    $('user-search').addEventListener('input', renderUsers);
+    let dbSearchTimer = null;
+    $('db-search').addEventListener('input', (e) => {
+      clearTimeout(dbSearchTimer);
+      dbSearchTimer = setTimeout(() => {
+        state.dbSearch = e.target.value.trim();
+        state.offset = 0;
+        fetchTablePage();
+      }, 260);
+    });
+    $('btn-prev-page').addEventListener('click', () => {
+      if (state.offset >= state.limit) { state.offset -= state.limit; fetchTablePage(); }
+    });
+    $('btn-next-page').addEventListener('click', () => {
+      if (state.offset + state.limit < state.totalRows) { state.offset += state.limit; fetchTablePage(); }
+    });
+
+    $('btn-save-cfg').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/admin/config', {
+          method: 'PUT',
+          body: JSON.stringify({
+            appVersion: $('cfg-version').value.trim(),
+            releaseNotes: $('cfg-notes').value,
+            downloadUrl: $('cfg-url').value.trim(),
+            maxUploadMb: Number($('cfg-max-mb').value) || 25,
+            maxTranslateWorkers: Number($('cfg-workers').value) || 2,
+            registrationEnabled: $('cfg-reg').checked,
+          }),
+        });
+        toast(`发布成功！当前最新版本 v${res.config.appVersion} 已全端生效`);
+        await loadOverview();
+      } catch (e) { toast('保存失败：' + e.message); }
+    });
+
+    $('btn-save-conn').addEventListener('click', async () => {
+      const saved = await window.adminBridge.saveConfig({
+        serverUrl: $('conn-input-url').value,
+        adminToken: $('conn-input-token').value,
+      });
+      state.serverUrl = saved.serverUrl;
+      state.adminToken = saved.adminToken;
+      $('conn-url').textContent = saved.serverUrl;
+      toast('连接配置已保存到本机，正在重连...');
+      await refreshActiveTab(false);
+    });
+
+    (async () => {
+      const cfg = await window.adminBridge.loadConfig();
+      state.serverUrl = cfg.serverUrl || 'https://aipczzcc.asia';
+      state.adminToken = cfg.adminToken || '';
+      $('conn-url').textContent = state.serverUrl;
+      $('conn-input-url').value = state.serverUrl;
+      $('conn-input-token').value = state.adminToken;
+      await refreshActiveTab(false);
+      setInterval(() => {
+        if ($('auto-refresh').checked && state.tab === 'overview') {
+          refreshActiveTab(true);
+        }
+      }, 5000);
+    })();
+  </script>
+</body>
+</html>

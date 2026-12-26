@@ -18,6 +18,7 @@ import {
   BookOpen,
   Calendar,
   Check,
+  Cloud,
   ExternalLink,
   FileText,
   Folder,
@@ -26,6 +27,7 @@ import {
   FolderPlus,
   GripVertical,
   Inbox,
+  Info,
   LayoutGrid,
   List,
   Loader2,
@@ -41,11 +43,14 @@ import {
   X,
 } from 'lucide-react';
 import { FolderColor, PaperFolder, TranslationTask } from '../types';
+import { api, isElectronEnv } from '../api/client';
+import { openOrShareRemoteFile } from '../utils/nativeBridge';
 import { getCcfBadgeStyle } from './PaperAnalysisPanel';
 
 interface LibraryViewProps {
   tasks: TranslationTask[];
   folders: PaperFolder[];
+  isCloudMode?: boolean;
   autoCleanPdfCache: boolean;
   cacheRetentionDays: number;
   onToggleAutoCleanPdf: (enabled: boolean) => Promise<void>;
@@ -131,6 +136,7 @@ const CUSTOM_PDF_APPS_STORAGE_KEY = 'scholarflow:customPdfApps';
 export const LibraryView: React.FC<LibraryViewProps> = ({
   tasks,
   folders,
+  isCloudMode = false,
   autoCleanPdfCache,
   cacheRetentionDays,
   onToggleAutoCleanPdf,
@@ -220,6 +226,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const draggingTaskIdRef = useRef<string | null>(null);
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
+
+  // 触控设备（vivo Pad 6 Pro 13.3" / iPhone 17 Pro Max）与点击查看用的文献简介抽屉弹窗
+  const [summarySheetTask, setSummarySheetTask] = useState<TranslationTask | null>(null);
+  const isDesktopElectron = isElectronEnv();
+  const canUseLocalExternalApp = !isCloudMode && isDesktopElectron;
 
   // 鼠标悬停浮窗简介状态（支持把鼠标平滑移入浮窗内部滚动阅读长简介，移开后自动消失）
   const [hoveredPreview, setHoveredPreview] = useState<{
@@ -360,23 +371,69 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   };
 
   const handleOpenExternal = async (
-    targetPath: string | null | undefined,
+    task: TranslationTask,
+    kind: 'translated' | 'original' | 'analysis',
     label: string,
     useSelectedApp = true
   ) => {
-    if (!targetPath) {
-      onNotify(`暂无可打开的${label}文件`);
+    const targetPath =
+      kind === 'translated'
+        ? task.outputMonoPath || task.outputDualPath
+        : kind === 'original'
+          ? task.filePath
+          : task.analysis?.markdownPath;
+
+    // 1. Mac 本地单机模式下，直接用所选系统应用（WPS / Adobe / 预览）打开本机文件
+    if (canUseLocalExternalApp && targetPath && window.scholarflow?.openExternalPath) {
+      const appPath = useSelectedApp && selectedAppPath ? selectedAppPath : null;
+      const res = await window.scholarflow.openExternalPath(targetPath, appPath);
+      if (!res.ok) {
+        onNotify(`打开${label}失败：${res.error || '文件不存在或已被移动'}`);
+      }
       return;
     }
-    if (!window.scholarflow?.openExternalPath) {
-      onNotify('请在桌面端应用中直接外部打开文件');
+
+    // 2. 桌面端（Windows / Mac）云端模式：优先读本机缓存秒开（0 流量、不走浏览器卡顿）；首次自动缓存到本地后用所选阅读器（WPS/Adobe/预览/系统默认）打开
+    let url = '';
+    let ext: '.pdf' | '.md' = '.pdf';
+    let fileTitle = task.analysis?.title || task.fileName || '文献';
+    const cacheKey = `${task.id}_${kind}`;
+    if (kind === 'translated') {
+      if (!task.outputMonoPath && !task.outputDualPath) {
+        onNotify(`暂无可打开的${label}文件`);
+        return;
+      }
+      url = api.getTaskPdfUrl(task.id, task.outputMonoPath ? 'mono' : 'dual');
+      fileTitle = `${fileTitle.replace(/\.pdf$/i, '')}_中文译文.pdf`;
+    } else if (kind === 'original') {
+      url = api.getTaskPdfUrl(task.id, 'original');
+      fileTitle = `${fileTitle.replace(/\.pdf$/i, '')}_原文.pdf`;
+    } else {
+      if (!task.analysis?.markdown && !task.analysis?.markdownPath) {
+        onNotify(`暂无可打开的${label}文件`);
+        return;
+      }
+      url = api.getTaskAnalysisMdUrl(task.id);
+      ext = '.md';
+      fileTitle = `${fileTitle.replace(/\.pdf$/i, '')}_论文解析.md`;
+    }
+
+    if (isDesktopElectron && window.scholarflow?.downloadAndOpenRemote) {
+      const appPath = useSelectedApp && selectedAppPath ? selectedAppPath : null;
+      onNotify(`正在检查本机缓存并打开${label}...`);
+      const res = await window.scholarflow.downloadAndOpenRemote(url, fileTitle, cacheKey, appPath);
+      if (!res.ok) {
+        onNotify(`打开${label}失败：${res.error || '请检查网络或重试'}`);
+      } else if (res.fromCache) {
+        onNotify(`已从本机缓存秒开${label}（零服务器流量）`);
+      } else {
+        onNotify(`已下载并缓存到本机，正在用本地阅读器打开${label}`);
+      }
       return;
     }
-    const appPath = useSelectedApp && selectedAppPath ? selectedAppPath : null;
-    const res = await window.scholarflow.openExternalPath(targetPath, appPath);
-    if (!res.ok) {
-      onNotify(`打开${label}失败：${res.error || '文件不存在或已被移动'}`);
-    }
+
+    // 3. 移动端（vivo Pad / iPhone）：同样优先读本机缓存秒开，首次自动落盘
+    await openOrShareRemoteFile(url, fileTitle, ext, onNotify, cacheKey);
   };
 
   const handleSubmitRename = async (taskId: string) => {
@@ -395,8 +452,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     onNotify('已保存文献备注');
   };
 
-  /** 计算鼠标悬停简介浮窗位置：自动防溢出屏幕左右和底边，紧贴卡片方便鼠标移入滚动 */
+  /** 计算鼠标悬停简介浮窗位置：仅在带鼠标悬停能力的设备触发，防触控设备误弹 */
   const handleShowHoverCard = (e: React.MouseEvent<HTMLElement>, task: TranslationTask) => {
+    if (typeof window !== 'undefined' && !window.matchMedia('(hover: hover)').matches) {
+      return;
+    }
     cancelHoverClose();
     if (renamingTaskId === task.id || editingNoteTaskId === task.id || draggingTaskId) {
       setHoveredPreview(null);
@@ -413,8 +473,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   return (
     <div className="flex-1 min-w-0 h-full flex app-canvas overflow-hidden relative transition-colors duration-200">
-      {/* ==================== 左栏：文件夹目录树 ==================== */}
-      <aside className="w-60 shrink-0 h-full flex flex-col border-r border-zinc-200/80 dark:border-zinc-800 bg-white/75 dark:bg-zinc-900/75 select-none">
+      {/* ==================== 左栏：文件夹目录树（Mac 与 vivo Pad 6 Pro 13.3" 始终侧栏展示，iPhone 折叠为顶部滑动条） ==================== */}
+      <aside className="hidden md:flex w-56 xl:w-64 shrink-0 h-full flex-col border-r border-zinc-200/80 dark:border-zinc-800 bg-white/75 dark:bg-zinc-900/75 select-none">
         <div className="app-drag h-14 shrink-0 px-4 flex items-center justify-between border-b border-zinc-200/70 dark:border-zinc-800">
           <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">文献文件夹</span>
           <button
@@ -679,20 +739,20 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {/* ==================== 右侧主区：宽敞的文献管理列表 ==================== */}
       <section className="flex-1 min-w-0 h-full flex flex-col">
         {/* 顶部工具栏 */}
-        <header className="app-drag h-14 shrink-0 px-6 flex items-center justify-between gap-3 bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header className="app-drag min-h-[3.5rem] shrink-0 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
+          <div className="flex items-center gap-2 min-w-0">
             <h1 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 truncate">
               {activeFolderLabel}
             </h1>
             <span className="text-xs font-mono text-zinc-400 shrink-0">
               {visibleTasks.length} 篇
             </span>
-            <span className="hidden lg:inline text-xs text-zinc-400">
-              · 鼠标移到文献上可查看简介
+            <span className="hidden xl:inline text-xs text-zinc-400">
+              · 悬停或点「简介」查看论文速览
             </span>
           </div>
 
-          <div className="app-no-drag flex items-center gap-2">
+          <div className="app-no-drag flex items-center gap-1.5 sm:gap-2 flex-wrap">
             {/* 文献自动清理全局直控开关：一键切换「不自动清理」或按保留期清理 */}
             <button
               onClick={() => onToggleAutoCleanPdf(!autoCleanPdfCache)}
@@ -701,7 +761,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   ? `当前已开启：超过 ${cacheRetentionDays} 天的未保护译文会自动清理。点击可改为「文献不自动清理」`
                   : '当前已保护：所有翻译后的 PDF 文献均不会自动清理。点击可开启到期自动清理'
               }
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
                 autoCleanPdfCache
                   ? 'bg-amber-500/15 border-amber-500/40 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
                   : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
@@ -725,14 +785,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <select
               value={sortMode}
               onChange={(e) => setSortMode(e.target.value as SortMode)}
-              className="px-2.5 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200/80 dark:border-zinc-700 text-xs text-zinc-700 dark:text-zinc-200"
+              className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200/80 dark:border-zinc-700 text-xs text-zinc-700 dark:text-zinc-200"
             >
               <option value="newest">最新添加</option>
-              <option value="ccf">CCF 等级优先</option>
-              <option value="name">按名称排序</option>
+              <option value="ccf">CCF 优先</option>
+              <option value="name">按名称</option>
             </select>
 
-            <div className="inline-flex p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200/80 dark:border-zinc-700">
+            <div className="hidden sm:inline-flex p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200/80 dark:border-zinc-700">
               <button
                 onClick={() => setViewMode('list')}
                 title="列表视图"
@@ -759,7 +819,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
             <button
               onClick={() => onImportPdfToFolder(currentCustomFolderId)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors"
+              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>导入文献</span>
@@ -767,9 +827,69 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         </header>
 
+        {/* 手机端横向文件夹快捷切换栏（仅 < 768px 显示，iPhone 17 Pro Max 单手流畅切换） */}
+        <div className="md:hidden px-4 py-2 bg-white/75 dark:bg-zinc-900/75 border-b border-zinc-200/70 dark:border-zinc-800 space-y-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            {[
+              { id: '__all__', label: `全部 (${counts.total})` },
+              { id: '__starred__', label: `★ 星标 (${counts.starred})` },
+              { id: '__ccf_a__', label: `CCF-A (${counts.ccfA})` },
+              { id: '__unfiled__', label: `未归类 (${counts.unfiled})` },
+              ...folders.map((f) => ({
+                id: f.id,
+                label: `📁 ${f.name} (${counts.folderCounts[f.id] || 0})`,
+              })),
+            ].map((pill) => {
+              const active = selectedFolder === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  onClick={() => setSelectedFolder(pill.id)}
+                  className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300'
+                  }`}
+                >
+                  {pill.label}
+                </button>
+              );
+            })}
+            <button
+              onClick={() => setCreatingFolder((v) => !v)}
+              className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs font-medium bg-blue-500/10 text-blue-600 dark:text-blue-400"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>新建</span>
+            </button>
+          </div>
+          {creatingFolder && (
+            <div className="flex items-center gap-2 pt-1">
+              <input
+                autoFocus
+                type="text"
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleCreateFolderSubmit();
+                  if (e.key === 'Escape') setCreatingFolder(false);
+                }}
+                placeholder="输入新文件夹名称..."
+                className="flex-1 px-3 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-xs"
+              />
+              <button
+                onClick={handleCreateFolderSubmit}
+                className="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium"
+              >
+                创建
+              </button>
+            </div>
+          )}
+        </div>
+
         {/* 搜索条 + 文献外部打开方式选择 */}
-        <div className="px-6 py-3 bg-white/50 dark:bg-zinc-900/40 border-b border-zinc-200/70 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3">
-          <div className="relative flex-1 min-w-[240px] max-w-xl">
+        <div className="px-4 sm:px-6 py-2.5 sm:py-3 bg-white/50 dark:bg-zinc-900/40 border-b border-zinc-200/70 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="relative flex-1 min-w-[200px] max-w-xl">
             <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -780,29 +900,52 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             />
           </div>
 
-          {/* 独立「打开方式」选项：随时一键切换 WPS / Adobe Acrobat / 预览 / 自定义 .app */}
-          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs shadow-sm">
-            <AppWindow className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
-            <span className="text-zinc-500 dark:text-zinc-400 shrink-0">PDF 打开方式：</span>
-            <select
-              value={selectedAppPath}
-              onChange={(e) => handleSelectOpenWithApp(e.target.value)}
-              className="bg-transparent text-zinc-900 dark:text-zinc-100 font-semibold focus:outline-none cursor-pointer"
-            >
-              <option value="">系统默认应用</option>
-              {allPdfApps.map((appItem) => (
-                <option key={appItem.path} value={appItem.path}>
-                  {appItem.name}
-                </option>
-              ))}
-              <option value="__pick_custom__">＋ 选择其他应用 (如 Adobe / WPS)...</option>
-            </select>
-          </div>
+          {isDesktopElectron ? (
+            /* 桌面端（Windows / Mac）均提供独立「打开方式」与「直达本机缓存文件夹」按钮 */
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs shadow-sm">
+                <AppWindow className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span className="text-zinc-500 dark:text-zinc-400 shrink-0">PDF 打开方式：</span>
+                <select
+                  value={selectedAppPath}
+                  onChange={(e) => handleSelectOpenWithApp(e.target.value)}
+                  className="bg-transparent text-zinc-900 dark:text-zinc-100 font-semibold focus:outline-none cursor-pointer"
+                >
+                  <option value="">系统默认应用</option>
+                  {allPdfApps.map((appItem) => (
+                    <option key={appItem.path} value={appItem.path}>
+                      {appItem.name}
+                    </option>
+                  ))}
+                  <option value="__pick_custom__">＋ 选择其他应用 (如 Adobe / WPS)...</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await window.scholarflow?.openLocalPaperCacheDir?.();
+                  if (res && !res.ok) {
+                    onNotify(`打开本机缓存目录失败：${res.error || ''}`);
+                  }
+                }}
+                title="打开本机已缓存的 PDF 文献文件夹（可自由查看、复制或删除本地副本，不影响云端）"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-xs font-medium text-emerald-700 dark:text-emerald-300 transition-colors"
+              >
+                <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                <span>本机文献缓存</span>
+              </button>
+            </div>
+          ) : (
+            <div className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-500/10 border border-blue-500/25 text-xs text-blue-700 dark:text-blue-300">
+              <Cloud className="w-3.5 h-3.5 shrink-0" />
+              <span>云端同步 · 首次打开自动缓存本机，再次点击零流量秒开</span>
+            </div>
+          )}
         </div>
 
         {/* 文献列表 / 网格主体 */}
         <div
-          className="flex-1 overflow-y-auto p-6"
+          className="flex-1 overflow-y-auto p-4 sm:p-6"
           onScroll={() => setHoveredPreview(null)}
         >
           {visibleTasks.length === 0 ? (
@@ -1008,12 +1151,27 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         </div>
                       </div>
 
-                      {/* 右侧操作区：直接用系统默认 PDF/Markdown 应用外部打开，不在软件窄窗内强行阅读 */}
+                      {/* 右侧操作区：直接用系统默认 PDF/Markdown 应用外部打开，并支持平板/手机一键滑出简介 */}
                       <div className="flex items-center gap-1.5 flex-wrap shrink-0 text-xs">
+                        <button
+                          onClick={() => {
+                            setHoveredPreview(null);
+                            setSummarySheetTask(task);
+                          }}
+                          title="查看论文结构化简介（支持平板与手机触屏滚动阅读）"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 font-medium transition-colors"
+                        >
+                          <Info className="w-3.5 h-3.5" />
+                          <span>简介</span>
+                        </button>
                         {translatedPath && (
                           <button
-                            onClick={() => handleOpenExternal(translatedPath, '中文译文 PDF')}
-                            title="用 macOS 预览或默认 PDF 应用打开中文译文"
+                            onClick={() => handleOpenExternal(task, 'translated', '中文译文 PDF')}
+                            title={
+                              canUseLocalExternalApp
+                                ? '用 macOS 预览或所选 PDF 应用打开中文译文'
+                                : '打开/下载云端中文译文 PDF'
+                            }
                             className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium shadow-sm transition-colors"
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
@@ -1022,20 +1180,24 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         )}
                         {task.filePath && (
                           <button
-                            onClick={() => handleOpenExternal(task.filePath, '英文原文 PDF')}
-                            title="用 macOS 预览或默认 PDF 应用打开英文原文"
+                            onClick={() => handleOpenExternal(task, 'original', '英文原文 PDF')}
+                            title={
+                              canUseLocalExternalApp
+                                ? '用 macOS 预览或所选 PDF 应用打开英文原文'
+                                : '打开/下载云端英文原文 PDF'
+                            }
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 font-medium transition-colors"
                           >
                             <FileText className="w-3.5 h-3.5" />
                             <span>打开原文</span>
                           </button>
                         )}
-                        {task.analysis?.markdownPath ? (
+                        {task.analysis?.markdownPath || task.analysis?.markdown ? (
                           <button
                             onClick={() =>
-                              handleOpenExternal(task.analysis?.markdownPath, '论文解析文档', false)
+                              handleOpenExternal(task, 'analysis', '论文解析文档', false)
                             }
-                            title="用系统默认 Markdown 应用打开完整 8 维度论文解析文档"
+                            title="打开完整 8 维度论文解析 Markdown 文档"
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-700 dark:text-purple-300 font-medium transition-colors"
                           >
                             <Sparkles className="w-3.5 h-3.5" />
@@ -1045,7 +1207,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           <button
                             disabled={task.analysisStatus === 'generating'}
                             onClick={() => onTriggerAnalysis(task.id)}
-                            title="自动调用 DeepSeek 生成悬停简介与 CCF 2026 等级"
+                            title="自动调用大模型生成悬停简介与 CCF 2026 等级"
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-purple-500/15 hover:bg-purple-500/25 text-purple-700 dark:text-purple-300 font-medium disabled:opacity-50"
                           >
                             {task.analysisStatus === 'generating' ? (
@@ -1056,21 +1218,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                             <span>生成简介</span>
                           </button>
                         ) : null}
-                        <button
-                          onClick={() => {
-                            const target = translatedPath || task.filePath;
-                            if (target && window.scholarflow) {
-                              window.scholarflow.revealPath(target);
-                            } else {
-                              onNotify('暂无可定位的本地文件');
-                            }
-                          }}
-                          title="在 macOS 访达 (Finder) 中定位文件"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/70 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300 transition-colors"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                          <span>Finder</span>
-                        </button>
+                        {canUseLocalExternalApp && (
+                          <button
+                            onClick={() => {
+                              const target = translatedPath || task.filePath;
+                              if (target && window.scholarflow) {
+                                window.scholarflow.revealPath(target);
+                              } else {
+                                onNotify('暂无可定位的本地文件');
+                              }
+                            }}
+                            title="在 macOS 访达 (Finder) 中定位文件"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/70 hover:bg-zinc-100 dark:hover:bg-zinc-700 text-zinc-600 dark:text-zinc-300 transition-colors"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                            <span>Finder</span>
+                          </button>
+                        )}
                         <button
                           onClick={() => onDeleteTask(task.id)}
                           title="删除该文献记录"
@@ -1174,6 +1338,153 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           )}
         </div>
       </section>
+
+      {/* ==================== 触控友好的文献简介 Bottom Sheet / 居中弹窗（vivo Pad 6 Pro & iPhone 17 Pro Max 最佳体验） ==================== */}
+      {summarySheetTask && (
+        <div
+          onClick={() => setSummarySheetTask(null)}
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end md:items-center justify-center p-0 md:p-6"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full md:max-w-xl max-h-[82vh] rounded-t-3xl md:rounded-3xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl flex flex-col overflow-hidden safe-bottom"
+          >
+            <div className="px-5 py-4 border-b border-zinc-200/80 dark:border-zinc-800 flex items-start justify-between gap-3 shrink-0">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap text-xs font-semibold text-blue-600 dark:text-blue-400">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>文献精读简介</span>
+                  {summarySheetTask.analysis?.ccfRating?.rank && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${getCcfBadgeStyle(
+                        summarySheetTask.analysis.ccfRating.rank
+                      )}`}
+                    >
+                      {summarySheetTask.analysis.ccfRating.rank}
+                    </span>
+                  )}
+                </div>
+                <h3 className="text-base font-bold text-zinc-900 dark:text-zinc-100 leading-6">
+                  {summarySheetTask.analysis?.title || summarySheetTask.fileName}
+                </h3>
+                {(summarySheetTask.analysis?.ccfRating?.venueName ||
+                  summarySheetTask.analysis?.detectedVenue ||
+                  summarySheetTask.analysis?.authors) && (
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {summarySheetTask.analysis?.ccfRating?.venueName ||
+                      summarySheetTask.analysis?.detectedVenue}
+                    {summarySheetTask.analysis?.year ? ` (${summarySheetTask.analysis.year})` : ''}
+                    {summarySheetTask.analysis?.authors
+                      ? ` · ${summarySheetTask.analysis.authors}`
+                      : ''}
+                  </p>
+                )}
+              </div>
+              <button
+                onClick={() => setSummarySheetTask(null)}
+                className="p-2 rounded-full bg-zinc-100 dark:bg-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto overscroll-contain px-5 py-4 space-y-4 text-sm">
+              {summarySheetTask.analysis?.tldr ? (
+                <>
+                  <div className="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-500/10 border border-blue-200/70 dark:border-blue-500/20 space-y-1">
+                    <div className="text-xs font-semibold text-blue-700 dark:text-blue-300">
+                      一句话总结
+                    </div>
+                    <p className="text-sm text-zinc-800 dark:text-zinc-100 leading-6">
+                      {summarySheetTask.analysis.tldr}
+                    </p>
+                  </div>
+
+                  {summarySheetTask.analysis.motivation && (
+                    <div className="space-y-1">
+                      <div className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                        研究背景与动机
+                      </div>
+                      <p className="text-sm text-zinc-700 dark:text-zinc-200 leading-6">
+                        {summarySheetTask.analysis.motivation}
+                      </p>
+                    </div>
+                  )}
+
+                  {summarySheetTask.analysis.contributions &&
+                    summarySheetTask.analysis.contributions.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                          核心贡献要点
+                        </div>
+                        <ul className="list-disc pl-5 space-y-1.5 text-sm text-zinc-700 dark:text-zinc-200 leading-6">
+                          {summarySheetTask.analysis.contributions.map((c, idx) => (
+                            <li key={idx}>{c}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                  {summarySheetTask.analysis.methodology && (
+                    <div className="space-y-1">
+                      <div className="text-xs font-semibold text-zinc-500 dark:text-zinc-400">
+                        核心方法概要
+                      </div>
+                      <p className="text-sm text-zinc-700 dark:text-zinc-200 leading-6">
+                        {summarySheetTask.analysis.methodology}
+                      </p>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="py-8 text-center space-y-3">
+                  <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                    这篇文献暂未生成结构化论文简介。
+                  </p>
+                  <button
+                    disabled={summarySheetTask.analysisStatus === 'generating'}
+                    onClick={() => {
+                      const tid = summarySheetTask.id;
+                      setSummarySheetTask(null);
+                      onTriggerAnalysis(tid);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>立即生成论文简介与 CCF 评定</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-zinc-200/80 dark:border-zinc-800 flex items-center justify-end gap-2 shrink-0 bg-zinc-50/70 dark:bg-zinc-950/40">
+              <button
+                onClick={() => {
+                  const t = summarySheetTask;
+                  setSummarySheetTask(null);
+                  onOpenTask(t, 'analysis');
+                }}
+                className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200"
+              >
+                查看完整 8 维解析
+              </button>
+              {(summarySheetTask.outputMonoPath || summarySheetTask.outputDualPath) && (
+                <button
+                  onClick={() => {
+                    const t = summarySheetTask;
+                    setSummarySheetTask(null);
+                    handleOpenExternal(t, 'translated', '中文译文 PDF');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>打开中文译文</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ==================== 鼠标悬停浮窗简介（鼠标可平滑移入上下滚动阅读，移开自动消失） ==================== */}
       {hoveredPreview && (

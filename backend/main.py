@@ -17,54 +17,148 @@ import csv
 import hashlib
 import io
 import json
+import os
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from auth import (
+    LOCAL_SINGLE_USER,
+    check_rate_limit,
+    create_access_token,
+    create_or_reuse_session,
+    get_client_ip,
+    get_current_user,
+    get_session_live_ts,
+    hash_password,
+    mark_session_offline,
+    verify_password,
+)
 from database import (
     GlossaryTermModel,
     PaperFolderModel,
+    RELEASES_DIR,
     SessionLocal,
     TextTranslationCacheModel,
     TextTranslationLogModel,
     TranslationTaskModel,
+    UserModel,
+    UserSessionModel,
     cleanup_expired_cache,
+    delete_user_account_data,
     get_cache_stats,
     get_db,
+    get_user_upload_root,
     init_db,
     load_settings,
     resolve_active_llm_config,
     save_settings,
+    seed_user_defaults,
     test_mysql_connection,
+    write_user_log,
 )
-from translator import run_analysis_for_task, run_translation_pipeline, test_deepseek_connection
+from translator import (
+    enqueue_translation,
+    ensure_translation_workers_started,
+    get_max_translate_workers,
+    get_queue_status,
+    run_analysis_for_task,
+    set_max_translate_workers,
+    test_deepseek_connection,
+)
+from admin_routes import (
+    ONLINE_WINDOW_SECONDS,
+    RELEASE_FILE_MAP,
+    admin_router,
+    get_available_platform_downloads,
+    get_runtime_config,
+)
 
-app = FastAPI(title="ScholarFlow Backend API", version="0.1.0")
+MAX_UPLOAD_MB = max(1, int(os.getenv("MAX_UPLOAD_MB", "25") or "25"))
+app = FastAPI(title="全能文献阅读工具 Backend API", version="1.0.0")
 
-# 允许本地 Electron 窗口和 Vite 开发服务器跨域访问后端 API
+# 允许全端（Web / Electron / Capacitor Android & iOS）跨域携带 Bearer Token 访问后端 API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(admin_router)
 
 
 @app.on_event("startup")
 def on_startup() -> None:
-    """服务启动时自动初始化数据库表和默认 CS 术语种子数据。"""
+    """服务启动时自动初始化数据库表、默认种子数据、修复上次热更新中断的任务并启动翻译队列。"""
     init_db()
+    # 若上次服务器热更新重启时有任务正处于 translating/queued，标记清晰提示并写入日志
+    with SessionLocal() as db:
+        interrupted = (
+            db.query(TranslationTaskModel)
+            .filter(TranslationTaskModel.status.in_(["translating", "queued"]))
+            .all()
+        )
+        for t in interrupted:
+            t.status = "failed"
+            t.stage = "服务重启中断，请重试"
+            t.error_message = "服务器刚完成热更新重启导致任务中断，请点击「重新翻译」即可恢复"
+            write_user_log(
+                level="WARN",
+                category="translate",
+                summary=f"任务因服务器重启被中断：《{t.file_name}》",
+                detail=f"task_id={t.id} 在服务重启前处于 translating/queued 状态，已自动标记为可重试",
+                user_id=t.user_id or "",
+                task_id=t.id,
+            )
+        if interrupted:
+            db.commit()
+    cfg_workers = int(get_runtime_config().get("maxTranslateWorkers", 2) or 2)
+    set_max_translate_workers(cfg_workers)
+    ensure_translation_workers_started()
+    write_user_log(
+        level="INFO",
+        category="system",
+        summary=f"云端后端服务启动完成（PDF 并发槽数：{get_max_translate_workers()}）",
+    )
 
 
 # ==================== Pydantic 请求体校验模型 ====================
+
+class AuthRegisterReq(BaseModel):
+    username: str
+    email: str
+    password: str
+    deviceId: Optional[str] = None
+    deviceName: Optional[str] = None
+    platform: Optional[str] = None
+    appVersion: Optional[str] = None
+
+
+class AuthLoginReq(BaseModel):
+    account: str
+    password: str
+    deviceId: Optional[str] = None
+    deviceName: Optional[str] = None
+    platform: Optional[str] = None
+    appVersion: Optional[str] = None
+
+
+class ChangePasswordReq(BaseModel):
+    oldPassword: str
+    newPassword: str
+
+
+class DeleteAccountReq(BaseModel):
+    password: str
 
 class GlossaryCreateReq(BaseModel):
     en: str
@@ -141,25 +235,379 @@ class CacheCleanupReq(BaseModel):
     cleanExpiredPdf: Optional[bool] = None
 
 
-# ==================== 1. 健康检查 ====================
+# ==================== 1. 健康检查、系统模式与多用户认证 ====================
 
 @app.get("/api/health")
-def health_check() -> Dict[str, str]:
-    return {"status": "ok", "service": "scholarflow-backend"}
+def health_check() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "omni-paper-reader-backend",
+        "mode": "local" if LOCAL_SINGLE_USER else "cloud",
+        "queue": get_queue_status(),
+    }
+
+
+@app.get("/api/system/info")
+def system_info(request: Request) -> Dict[str, Any]:
+    """供五端客户端探测云端运行状态与最新版本号（附带各平台服务器直链安装包）。"""
+    cfg = get_runtime_config()
+    base_origin = str(request.base_url).rstrip("/")
+    # 反代下统一优先用 https 协议构造下载直链
+    if request.headers.get("x-forwarded-proto") == "https" and base_origin.startswith("http://"):
+        base_origin = "https://" + base_origin[len("http://"):]
+    return {
+        "mode": "local" if LOCAL_SINGLE_USER else "cloud",
+        "appVersion": cfg.get("appVersion", "0.2"),
+        "releaseNotes": cfg.get("releaseNotes", ""),
+        "downloadUrl": cfg.get("downloadUrl", f"{base_origin}/api/app/download/auto"),
+        "platformDownloads": get_available_platform_downloads(base_origin),
+        "requireAuth": not LOCAL_SINGLE_USER,
+        "registrationEnabled": bool(cfg.get("registrationEnabled", True)),
+        "maxUploadMb": int(cfg.get("maxUploadMb", MAX_UPLOAD_MB)),
+        "maxTranslateWorkers": get_max_translate_workers(),
+        "queue": get_queue_status(),
+    }
+
+
+@app.get("/api/app/version")
+def get_app_version(request: Request) -> Dict[str, Any]:
+    """独立版本检查接口，供客户端设置页「检查更新」与启动静默检测调用。"""
+    cfg = get_runtime_config()
+    base_origin = str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto") == "https" and base_origin.startswith("http://"):
+        base_origin = "https://" + base_origin[len("http://"):]
+    return {
+        "version": cfg.get("appVersion", "0.2"),
+        "releaseNotes": cfg.get("releaseNotes", ""),
+        "downloadUrl": cfg.get("downloadUrl", f"{base_origin}/api/app/download/auto"),
+        "platformDownloads": get_available_platform_downloads(base_origin),
+    }
+
+
+@app.api_route("/api/app/download/{platform}", methods=["GET", "HEAD"])
+def download_release_package(platform: str, request: Request):
+    """
+    全平台高速自托管安装包直链下载接口：
+    - platform=android -> 下载 vivo Pad / 安卓最新 .apk
+    - platform=mac     -> 下载 macOS Apple Silicon 最新 .zip
+    - platform=win     -> 下载 Windows 64位最新 .zip
+    - platform=auto    -> 根据请求 User-Agent 自动识别设备并推送对应安装包
+    """
+    plat = (platform or "auto").strip().lower()
+    if plat == "auto":
+        ua = (request.headers.get("user-agent") or "").lower()
+        if "android" in ua:
+            plat = "android"
+        elif "windows" in ua:
+            plat = "win"
+        elif "macintosh" in ua or "mac os" in ua:
+            plat = "mac"
+        else:
+            plat = "android"
+
+    fname = RELEASE_FILE_MAP.get(plat)
+    if not fname:
+        raise HTTPException(status_code=404, detail="不支持的安装包平台")
+
+    file_path = RELEASES_DIR / fname
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail=f"服务器尚未上传 {plat} 平台的安装包")
+
+    ver = get_runtime_config().get("appVersion", "0.2")
+    if plat == "android":
+        media_type = "application/vnd.android.package-archive"
+        download_name = f"OmniPaperReader-v{ver}.apk"
+    elif plat == "mac":
+        media_type = "application/zip"
+        download_name = f"OmniPaperReader-mac-v{ver}.zip"
+    else:
+        media_type = "application/zip"
+        download_name = f"OmniPaperReader-win-v{ver}.zip"
+
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        filename=download_name,
+    )
+
+
+@app.post("/api/auth/register")
+def register_user(
+    req: AuthRegisterReq, request: Request, db: Session = Depends(get_db)
+) -> Dict[str, Any]:
+    """开放注册接口：带 IP 限流、注册总开关、用户名与必填邮箱校验，并自动为新账号初始化默认 CS 词库。"""
+    if not get_runtime_config().get("registrationEnabled", True):
+        raise HTTPException(status_code=403, detail="当前已暂停开放新用户注册，请联系管理员")
+    check_rate_limit(f"register:{get_client_ip(request)}", max_calls=8, window_seconds=3600)
+
+    username = (req.username or "").strip()
+    email = (req.email or "").strip().lower()
+    password = req.password or ""
+
+    if not re.match(r"^[a-zA-Z0-9_\-\u4e00-\u9fff]{2,32}$", username):
+        raise HTTPException(status_code=400, detail="用户名需为 2~32 位中英文、数字或下划线")
+    if not email or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise HTTPException(status_code=400, detail="请填写有效的邮箱地址")
+    if len(password) < 6 or len(password) > 128:
+        raise HTTPException(status_code=400, detail="密码长度需在 6~128 位之间")
+
+    if db.query(UserModel).filter(UserModel.username == username).first():
+        raise HTTPException(status_code=409, detail="该用户名已被注册，请换一个")
+    if db.query(UserModel).filter(UserModel.email == email).first():
+        raise HTTPException(status_code=409, detail="该邮箱已被注册，请直接登录")
+
+    user = UserModel(
+        id=f"usr-{uuid.uuid4().hex[:12]}",
+        username=username,
+        email=email,
+        password_hash=hash_password(password),
+        role="user",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    seed_user_defaults(db, user.id)
+
+    sess = create_or_reuse_session(
+        db,
+        user,
+        request,
+        device_id=req.deviceId,
+        device_name=req.deviceName,
+        platform=req.platform,
+        app_version=req.appVersion,
+    )
+    token = create_access_token(user.id, user.username, session_id=sess.id)
+    write_user_log(
+        level="INFO",
+        category="auth",
+        summary=f"新用户注册并登录：{user.username}（{sess.device_name}）",
+        detail=f"ip={sess.ip_address}, platform={sess.platform}, ver={sess.app_version}",
+        user_id=user.id,
+        username=user.username,
+    )
+    return {
+        "accessToken": token,
+        "tokenType": "bearer",
+        "sessionId": sess.id,
+        "user": user.to_dict(),
+    }
+
+
+@app.post("/api/auth/login")
+def login_user(
+    req: AuthLoginReq, request: Request, db: Session = Depends(get_db)
+) -> Dict[str, Any]:
+    """支持用户名或邮箱登录，带防暴力破解限流与多设备会话登记。"""
+    check_rate_limit(f"login:{get_client_ip(request)}", max_calls=20, window_seconds=600)
+
+    account = (req.account or "").strip()
+    password = req.password or ""
+    if not account or not password:
+        raise HTTPException(status_code=400, detail="请输入账号和密码")
+
+    user = (
+        db.query(UserModel)
+        .filter((UserModel.username == account) | (UserModel.email == account.lower()))
+        .first()
+    )
+    if not user or not verify_password(password, user.password_hash):
+        write_user_log(
+            level="WARN",
+            category="auth",
+            summary=f"登录失败：账号或密码错误（尝试账号：{account[:40]}）",
+            detail=f"ip={get_client_ip(request)}",
+        )
+        raise HTTPException(status_code=401, detail="用户名/邮箱或密码错误")
+
+    sess = create_or_reuse_session(
+        db,
+        user,
+        request,
+        device_id=req.deviceId,
+        device_name=req.deviceName,
+        platform=req.platform,
+        app_version=req.appVersion,
+    )
+    token = create_access_token(user.id, user.username, session_id=sess.id)
+    write_user_log(
+        level="INFO",
+        category="auth",
+        summary=f"用户登录成功：{user.username}（{sess.device_name}）",
+        detail=f"ip={sess.ip_address}, platform={sess.platform}, ver={sess.app_version}",
+        user_id=user.id,
+        username=user.username,
+    )
+    return {
+        "accessToken": token,
+        "tokenType": "bearer",
+        "sessionId": sess.id,
+        "user": user.to_dict(),
+    }
+
+
+@app.post("/api/auth/logout")
+def logout_user(
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """主动退出登录：立即将当前设备会话标为离线，后台在线人数 0 秒同步下降。"""
+    sid = getattr(request.state, "session_id", "")
+    if sid:
+        sess = db.get(UserSessionModel, sid)
+        dev_name = sess.device_name if sess else "当前设备"
+        mark_session_offline(db, sid)
+        write_user_log(
+            level="INFO",
+            category="auth",
+            summary=f"用户退出登录：{current_user.username}（{dev_name}）",
+            detail=f"session_id={sid}, ip={get_client_ip(request)}",
+            user_id=current_user.id,
+            username=current_user.username,
+        )
+    return {"ok": True}
+
+
+@app.post("/api/auth/heartbeat")
+def auth_heartbeat(
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """轻量级在线心跳接口（每 30 秒调用一次），保持本设备精准在线状态。"""
+    return {
+        "ok": True,
+        "sessionId": getattr(request.state, "session_id", ""),
+        "username": current_user.username,
+    }
+
+
+@app.get("/api/auth/sessions")
+def list_my_sessions(
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """列出当前账号在所有已登录设备（Mac / Windows / vivo Pad / iPhone / Web）上的会话与实时在线状态。"""
+    import time as _time
+
+    current_sid = getattr(request.state, "session_id", "")
+    now_ts = _time.time()
+    rows = (
+        db.query(UserSessionModel)
+        .filter(
+            UserSessionModel.user_id == current_user.id,
+            UserSessionModel.is_online == 1,
+        )
+        .order_by(UserSessionModel.last_active_ts.desc())
+        .all()
+    )
+    devices: List[Dict[str, Any]] = []
+    for s in rows:
+        live_ts = get_session_live_ts(s.id, float(s.last_active_ts or 0.0))
+        live_online = (now_ts - live_ts) <= ONLINE_WINDOW_SECONDS
+        last_str = (
+            datetime.fromtimestamp(live_ts).strftime("%Y-%m-%d %H:%M:%S")
+            if live_ts > 0
+            else (s.last_active_at or "")
+        )
+        devices.append(
+            {
+                "id": s.id,
+                "deviceId": s.device_id,
+                "deviceName": s.device_name or "未知设备",
+                "platform": s.platform or "web",
+                "appVersion": s.app_version or "",
+                "ipAddress": s.ip_address or "",
+                "isOnline": live_online,
+                "isCurrent": bool(current_sid and s.id == current_sid),
+                "lastActiveAt": last_str,
+                "createdAt": s.created_at or "",
+            }
+        )
+    # 当前设备排最前，其次在线设备
+    devices.sort(key=lambda d: (0 if d["isCurrent"] else 1, 0 if d["isOnline"] else 1))
+    return {"sessions": devices, "currentSessionId": current_sid}
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+def revoke_my_session(
+    session_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """允许用户在个人账号中心远程下线自己的另一台设备。"""
+    row = (
+        db.query(UserSessionModel)
+        .filter(UserSessionModel.id == session_id, UserSessionModel.user_id == current_user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="未找到该设备登录会话")
+    mark_session_offline(db, session_id)
+    return {"ok": True, "sessionId": session_id}
+
+
+@app.get("/api/auth/me")
+def get_me(current_user: UserModel = Depends(get_current_user)) -> Dict[str, Any]:
+    return {"user": current_user.to_dict(), "mode": "local" if LOCAL_SINGLE_USER else "cloud"}
+
+
+@app.post("/api/auth/change-password")
+def change_password(
+    req: ChangePasswordReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """修改当前登录账号的密码（需校验原密码）。"""
+    if LOCAL_SINGLE_USER:
+        raise HTTPException(status_code=400, detail="本机单机模式无需密码管理")
+    if not verify_password(req.oldPassword or "", current_user.password_hash or ""):
+        raise HTTPException(status_code=400, detail="原密码不正确")
+    new_pwd = req.newPassword or ""
+    if len(new_pwd) < 6 or len(new_pwd) > 128:
+        raise HTTPException(status_code=400, detail="新密码长度需在 6~128 位之间")
+    if new_pwd == req.oldPassword:
+        raise HTTPException(status_code=400, detail="新密码不能与原密码相同")
+    current_user.password_hash = hash_password(new_pwd)
+    db.commit()
+    return {"ok": True, "message": "密码修改成功"}
+
+
+@app.post("/api/auth/delete-account")
+def delete_account(
+    req: DeleteAccountReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """永久注销当前云端账号：校验当前密码后彻底删除该用户的全部云端文献、词库、配置与账号记录。"""
+    if LOCAL_SINGLE_USER:
+        raise HTTPException(status_code=400, detail="本机单机模式不支持注销账号")
+    if not verify_password(req.password or "", current_user.password_hash or ""):
+        raise HTTPException(status_code=400, detail="当前密码不正确，无法注销账号")
+    delete_user_account_data(db, current_user.id)
+    return {"ok": True, "deleted": True}
 
 
 @app.get("/api/stats/costs")
-def get_cost_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
+def get_cost_summary(
+    current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)
+) -> Dict[str, Any]:
     """
-    汇总所有历史任务的 DeepSeek API 花费（拆分「文献翻译」「论文解析」「文本快译」三项，
+    汇总当前登录用户的 API 花费（拆分「文献翻译」「论文解析」「文本快译」三项，
     并按自然日聚合每日花费与明细列表），供「费用统计」页面展示与导出账单。
     """
     from datetime import datetime
 
     today_prefix = datetime.now().strftime("%Y-%m-%d")
-    rows = db.query(TranslationTaskModel).all()
+    rows = (
+        db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.user_id == current_user.id)
+        .all()
+    )
     text_rows = (
         db.query(TextTranslationLogModel)
+        .filter(TextTranslationLogModel.user_id == current_user.id)
         .order_by(TextTranslationLogModel.created_at.desc(), TextTranslationLogModel.id.desc())
         .all()
     )
@@ -251,14 +699,16 @@ def get_cost_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
 
 @app.get("/api/stats/balance")
-def get_deepseek_balance(db: Session = Depends(get_db)) -> Dict[str, Any]:
+def get_deepseek_balance(
+    current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)
+) -> Dict[str, Any]:
     """
     调用 DeepSeek 官方余额查询接口 `GET /user/balance`，拉取账号真实剩余余额（CNY/USD）。
     如果用户尚未填写 API Key 或网络不通，优雅降级返回 ok=False，不影响主界面使用。
     """
     import httpx
 
-    settings = load_settings(db)
+    settings = load_settings(db, user_id=current_user.id)
     api_key = (settings.get("deepseekApiKey") or "").strip()
     base_url = (settings.get("deepseekBaseUrl") or "https://api.deepseek.com").rstrip("/")
     if not api_key:
@@ -293,17 +743,27 @@ def get_deepseek_balance(db: Session = Depends(get_db)) -> Dict[str, Any]:
 # ==================== 2. 本地词库 CRUD 接口 ====================
 
 @app.get("/api/glossary")
-def list_glossary(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
-    rows = db.query(GlossaryTermModel).order_by(GlossaryTermModel.created_at.desc()).all()
+def list_glossary(
+    current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)
+) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(GlossaryTermModel)
+        .filter(GlossaryTermModel.user_id == current_user.id)
+        .order_by(GlossaryTermModel.created_at.desc())
+        .all()
+    )
     return [r.to_dict() for r in rows]
 
 
 @app.post("/api/glossary")
 def create_glossary_term(
-    req: GlossaryCreateReq, db: Session = Depends(get_db)
+    req: GlossaryCreateReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     row = GlossaryTermModel(
         id=f"term-{uuid.uuid4().hex[:8]}",
+        user_id=current_user.id,
         en=req.en.strip(),
         zh=req.en.strip() if req.strategy == "keep_en" else (req.zh.strip() or req.en.strip()),
         strategy=req.strategy,
@@ -319,9 +779,16 @@ def create_glossary_term(
 
 @app.put("/api/glossary/{term_id}")
 def update_glossary_term(
-    term_id: str, req: GlossaryUpdateReq, db: Session = Depends(get_db)
+    term_id: str,
+    req: GlossaryUpdateReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    row = db.get(GlossaryTermModel, term_id)
+    row = (
+        db.query(GlossaryTermModel)
+        .filter(GlossaryTermModel.id == term_id, GlossaryTermModel.user_id == current_user.id)
+        .first()
+    )
     if not row:
         raise HTTPException(status_code=404, detail="术语不存在")
     row.strategy = req.strategy
@@ -332,8 +799,16 @@ def update_glossary_term(
 
 
 @app.delete("/api/glossary/{term_id}")
-def delete_glossary_term(term_id: str, db: Session = Depends(get_db)) -> Dict[str, bool]:
-    row = db.get(GlossaryTermModel, term_id)
+def delete_glossary_term(
+    term_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, bool]:
+    row = (
+        db.query(GlossaryTermModel)
+        .filter(GlossaryTermModel.id == term_id, GlossaryTermModel.user_id == current_user.id)
+        .first()
+    )
     if not row:
         raise HTTPException(status_code=404, detail="术语不存在")
     db.delete(row)
@@ -423,12 +898,14 @@ def _parse_uploaded_glossary(filename: str, content: bytes) -> List[Dict[str, st
 
 @app.post("/api/glossary/import")
 async def import_glossary_batch(
-    file: UploadFile = File(...), db: Session = Depends(get_db)
+    file: UploadFile = File(...),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """
     批量导入词库（支持 CSV / Excel .xlsx / JSON）：
     - 已存在的英文术语（忽略大小写）自动更新译法与策略，避免重复；
-    - 新术语批量插入数据库并返回最新统计。
+    - 新术语批量插入当前用户词库并返回最新统计。
     """
     content = await file.read()
     if not content:
@@ -436,9 +913,12 @@ async def import_glossary_batch(
 
     raw_rows = _parse_uploaded_glossary(file.filename or "glossary.csv", content)
 
-    # 先把现有词库做成 {en.lower(): row} 字典，O(1) 查重更新
+    # 先把当前用户现有词库做成 {en.lower(): row} 字典，O(1) 查重更新
     existing_map = {
-        r.en.lower(): r for r in db.query(GlossaryTermModel).all()
+        r.en.lower(): r
+        for r in db.query(GlossaryTermModel)
+        .filter(GlossaryTermModel.user_id == current_user.id)
+        .all()
     }
 
     inserted = 0
@@ -469,6 +949,7 @@ async def import_glossary_batch(
         else:
             new_row = GlossaryTermModel(
                 id=f"imp-{uuid.uuid4().hex[:8]}",
+                user_id=current_user.id,
                 en=en,
                 zh=final_zh,
                 strategy=strategy,
@@ -492,22 +973,29 @@ async def import_glossary_batch(
 # ==================== 3. 系统设置与连通性测试 ====================
 
 @app.get("/api/settings")
-def get_settings_api(db: Session = Depends(get_db)) -> Dict[str, Any]:
-    return load_settings(db)
+def get_settings_api(
+    current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)
+) -> Dict[str, Any]:
+    return load_settings(db, user_id=current_user.id)
 
 
 @app.put("/api/settings")
 def update_settings_api(
-    payload: Dict[str, Any], db: Session = Depends(get_db)
+    payload: Dict[str, Any],
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    saved = save_settings(db, payload)
-    # 保存设置（例如用户刚调短缓存保留天数）后立刻按新策略清理一次过期缓存
-    cleanup_expired_cache(db)
+    saved = save_settings(db, payload, user_id=current_user.id)
+    # 保存设置（例如用户刚调短缓存保留天数）后立刻按新策略清理当前用户过期缓存
+    cleanup_expired_cache(db, user_id=current_user.id)
     return saved
 
 
 @app.post("/api/settings/test-deepseek")
-def test_deepseek_api(req: DeepSeekTestReq) -> Dict[str, Any]:
+def test_deepseek_api(
+    req: DeepSeekTestReq,
+    current_user: UserModel = Depends(get_current_user),
+) -> Dict[str, Any]:
     ok, message, latency_ms = test_deepseek_connection(
         api_key=req.deepseekApiKey,
         base_url=req.deepseekBaseUrl,
@@ -518,7 +1006,10 @@ def test_deepseek_api(req: DeepSeekTestReq) -> Dict[str, Any]:
 
 
 @app.post("/api/settings/test-mysql")
-def test_mysql_api(req: MysqlTestReq) -> Dict[str, Any]:
+def test_mysql_api(
+    req: MysqlTestReq,
+    current_user: UserModel = Depends(get_current_user),
+) -> Dict[str, Any]:
     try:
         test_mysql_connection(
             host=req.mysqlHost,
@@ -548,10 +1039,13 @@ def _serialize_task_with_disk_check(task: TranslationTaskModel) -> Dict[str, Any
 
 
 @app.get("/api/tasks")
-def list_tasks(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
-    # 按创建时间倒序返回，最新翻译的文献排在最前面
+def list_tasks(
+    current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)
+) -> List[Dict[str, Any]]:
+    # 仅返回当前登录用户的文献任务，按创建时间倒序排列
     rows = (
         db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.user_id == current_user.id)
         .order_by(TranslationTaskModel.created_at.desc(), TranslationTaskModel.id.desc())
         .all()
     )
@@ -561,19 +1055,28 @@ def list_tasks(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
 @app.post("/api/tasks/translate")
 def start_translation_task(
     req: TranslateStartReq,
-    background_tasks: BackgroundTasks,
+    current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
+    """本机桌面模式接口：按本地磁盘路径发起 PDF 翻译任务（云端/移动端请使用 /api/tasks/upload）。"""
+    if not LOCAL_SINGLE_USER:
+        raise HTTPException(
+            status_code=400,
+            detail="云端模式请通过文件上传接口 (/api/tasks/upload) 提交 PDF",
+        )
     pdf_path = Path(req.filePath)
     if not pdf_path.exists():
         raise HTTPException(status_code=400, detail="选中的本地 PDF 文件不存在")
 
-    # 检查本地是否已有同一 PDF 的已完成翻译且译文文件仍在磁盘上，直接 0 花费复用
+    # 检查当前用户是否已有同一 PDF 的已完成翻译且译文文件仍在磁盘上，直接 0 花费复用
     if not req.forceRetranslate:
         resolved_input = str(pdf_path.resolve())
         existing_tasks = (
             db.query(TranslationTaskModel)
-            .filter(TranslationTaskModel.status == "completed")
+            .filter(
+                TranslationTaskModel.user_id == current_user.id,
+                TranslationTaskModel.status == "completed",
+            )
             .order_by(TranslationTaskModel.created_at.desc(), TranslationTaskModel.id.desc())
             .all()
         )
@@ -595,6 +1098,7 @@ def start_translation_task(
 
     task = TranslationTaskModel(
         id=f"task-{uuid.uuid4().hex[:8]}",
+        user_id=current_user.id,
         file_name=req.fileName,
         input_path=req.filePath,
         domain=req.domain,
@@ -607,14 +1111,109 @@ def start_translation_task(
     db.commit()
     db.refresh(task)
 
-    # 把耗时翻译流水线交给后台线程执行，接口立刻返回 task 对象给前端
-    background_tasks.add_task(run_translation_pipeline, task.id)
-    return task.to_dict()
+    enqueue_translation(task.id, current_user.id)
+    db.refresh(task)
+    return _serialize_task_with_disk_check(task)
+
+
+@app.post("/api/tasks/upload")
+async def upload_and_translate_pdf(
+    request: Request,
+    file: UploadFile = File(...),
+    domain: str = Form("NLP & LLM"),
+    folderId: Optional[str] = Form(None),
+    forceRetranslate: bool = Form(False),
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    全平台/云端 PDF 上传与翻译接口（供阿里云部署下的 Mac / iPhone / iPad / 安卓平板统一调用）：
+    1. IP + 用户限流，防止公网恶意刷上传；
+    2. 校验文件大小上限（默认 25 MB）与 `%PDF-` 文件头魔数，拒绝伪造文件；
+    3. 存入 `uploads/{user_id}/` 隔离目录并投递至受控并发翻译队列，防止 2C2G 服务器 OOM。
+    """
+    check_rate_limit(f"upload:{current_user.id}:{get_client_ip(request)}", max_calls=20, window_seconds=3600)
+
+    raw_name = Path(file.filename or "paper.pdf").name
+    if not raw_name.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .pdf 格式的文献文件")
+
+    content = await file.read()
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
+    if not content:
+        raise HTTPException(status_code=400, detail="上传的 PDF 文件为空")
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"单篇 PDF 不能超过 {MAX_UPLOAD_MB} MB（当前 {len(content) / (1024 * 1024):.1f} MB）",
+        )
+    if not content[:5] == b"%PDF-":
+        raise HTTPException(status_code=400, detail="文件内容不是合法的 PDF 文档")
+
+    # 按文件 SHA-256 去重：同一用户重复上传同一篇已翻译文献时 0 花费直接秒开
+    file_hash = hashlib.sha256(content).hexdigest()[:16]
+    upload_dir = get_user_upload_root(current_user.id)
+    safe_stem = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", Path(raw_name).stem).strip(" .")[:80] or "paper"
+    saved_pdf_path = upload_dir / f"{safe_stem}_{file_hash}.pdf"
+
+    if not forceRetranslate:
+        existing_tasks = (
+            db.query(TranslationTaskModel)
+            .filter(
+                TranslationTaskModel.user_id == current_user.id,
+                TranslationTaskModel.status == "completed",
+            )
+            .order_by(TranslationTaskModel.created_at.desc(), TranslationTaskModel.id.desc())
+            .all()
+        )
+        for old in existing_tasks:
+            same_hash = old.input_path and file_hash in Path(old.input_path).name
+            has_local_output = bool(
+                (old.output_mono_path and Path(old.output_mono_path).exists())
+                or (old.output_dual_path and Path(old.output_dual_path).exists())
+            )
+            if same_hash and has_local_output:
+                if folderId and not old.folder_id:
+                    old.folder_id = folderId
+                    db.commit()
+                    db.refresh(old)
+                payload = _serialize_task_with_disk_check(old)
+                payload["fromCache"] = True
+                return payload
+
+    saved_pdf_path.write_bytes(content)
+
+    task = TranslationTaskModel(
+        id=f"task-{uuid.uuid4().hex[:8]}",
+        user_id=current_user.id,
+        file_name=raw_name,
+        input_path=str(saved_pdf_path),
+        domain=domain or "NLP & LLM",
+        folder_id=(folderId or "").strip() or None,
+        status="queued",
+        progress=0,
+        stage="已上传至云端，加入翻译队列...",
+    )
+    db.add(task)
+    db.commit()
+    db.refresh(task)
+
+    enqueue_translation(task.id, current_user.id)
+    db.refresh(task)
+    return _serialize_task_with_disk_check(task)
 
 
 @app.get("/api/tasks/{task_id}")
-def get_task_detail(task_id: str, db: Session = Depends(get_db)) -> Dict[str, Any]:
-    task = db.get(TranslationTaskModel, task_id)
+def get_task_detail(
+    task_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    task = (
+        db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.id == task_id, TranslationTaskModel.user_id == current_user.id)
+        .first()
+    )
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     return _serialize_task_with_disk_check(task)
@@ -624,10 +1223,15 @@ def get_task_detail(task_id: str, db: Session = Depends(get_db)) -> Dict[str, An
 def trigger_task_analysis(
     task_id: str,
     background_tasks: BackgroundTasks,
+    current_user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """手动触发或重新生成某篇论文的结构化解析与 CCF 2026 等级评定。"""
-    task = db.get(TranslationTaskModel, task_id)
+    task = (
+        db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.id == task_id, TranslationTaskModel.user_id == current_user.id)
+        .first()
+    )
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     if not Path(task.input_path).exists():
@@ -642,15 +1246,22 @@ def trigger_task_analysis(
 
 @app.patch("/api/tasks/{task_id}")
 def update_task_metadata(
-    task_id: str, req: TaskMetaUpdateReq, db: Session = Depends(get_db)
+    task_id: str,
+    req: TaskMetaUpdateReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """
     更新某篇 PDF 文献的管理元数据：
     - 重命名显示标题（不影响磁盘原文件与译文路径）
     - 移动到指定文件夹（传空字符串 "" 可移回「未归类」）
-    - 星标收藏、自定义标签列表、个人阅读笔记
+    - 星标收藏、防清理永久保留、自定义标签列表、个人阅读笔记
     """
-    task = db.get(TranslationTaskModel, task_id)
+    task = (
+        db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.id == task_id, TranslationTaskModel.user_id == current_user.id)
+        .first()
+    )
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
@@ -661,7 +1272,16 @@ def update_task_metadata(
         task.file_name = new_title
 
     if req.folderId is not None:
-        task.folder_id = req.folderId.strip() or None
+        fid = req.folderId.strip() or None
+        if fid:
+            owns_folder = (
+                db.query(PaperFolderModel)
+                .filter(PaperFolderModel.id == fid, PaperFolderModel.user_id == current_user.id)
+                .first()
+            )
+            if not owns_folder:
+                raise HTTPException(status_code=404, detail="目标文件夹不存在")
+        task.folder_id = fid
 
     if req.isStarred is not None:
         task.is_starred = 1 if req.isStarred else 0
@@ -671,7 +1291,6 @@ def update_task_metadata(
 
     if req.tags is not None:
         cleaned_tags = [t.strip() for t in req.tags if t and t.strip()]
-        # 去重保持顺序
         task.tags_json = json.dumps(list(dict.fromkeys(cleaned_tags)), ensure_ascii=False)
 
     if req.userNote is not None:
@@ -685,18 +1304,30 @@ def update_task_metadata(
 # ==================== 4.5 文献管理文件夹 CRUD ====================
 
 @app.get("/api/folders")
-def list_folders(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
-    rows = db.query(PaperFolderModel).order_by(PaperFolderModel.created_at.asc()).all()
+def list_folders(
+    current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)
+) -> List[Dict[str, Any]]:
+    rows = (
+        db.query(PaperFolderModel)
+        .filter(PaperFolderModel.user_id == current_user.id)
+        .order_by(PaperFolderModel.created_at.asc())
+        .all()
+    )
     return [r.to_dict() for r in rows]
 
 
 @app.post("/api/folders")
-def create_folder(req: FolderReq, db: Session = Depends(get_db)) -> Dict[str, Any]:
+def create_folder(
+    req: FolderReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
     name = (req.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="文件夹名称不能为空")
     folder = PaperFolderModel(
         id=f"fld-{uuid.uuid4().hex[:8]}",
+        user_id=current_user.id,
         name=name,
         color=req.color or "blue",
     )
@@ -708,9 +1339,16 @@ def create_folder(req: FolderReq, db: Session = Depends(get_db)) -> Dict[str, An
 
 @app.patch("/api/folders/{folder_id}")
 def update_folder(
-    folder_id: str, req: FolderReq, db: Session = Depends(get_db)
+    folder_id: str,
+    req: FolderReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    folder = db.get(PaperFolderModel, folder_id)
+    folder = (
+        db.query(PaperFolderModel)
+        .filter(PaperFolderModel.id == folder_id, PaperFolderModel.user_id == current_user.id)
+        .first()
+    )
     if not folder:
         raise HTTPException(status_code=404, detail="文件夹不存在")
     name = (req.name or "").strip()
@@ -725,23 +1363,40 @@ def update_folder(
 
 
 @app.delete("/api/folders/{folder_id}")
-def delete_folder(folder_id: str, db: Session = Depends(get_db)) -> Dict[str, bool]:
+def delete_folder(
+    folder_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, bool]:
     """删除文件夹：仅移除文件夹本身，里面的文献自动回到「未归类」，绝不删除文献数据。"""
-    folder = db.get(PaperFolderModel, folder_id)
+    folder = (
+        db.query(PaperFolderModel)
+        .filter(PaperFolderModel.id == folder_id, PaperFolderModel.user_id == current_user.id)
+        .first()
+    )
     if not folder:
         raise HTTPException(status_code=404, detail="文件夹不存在")
-    db.query(TranslationTaskModel).filter(TranslationTaskModel.folder_id == folder_id).update(
-        {TranslationTaskModel.folder_id: None}
-    )
+    db.query(TranslationTaskModel).filter(
+        TranslationTaskModel.folder_id == folder_id,
+        TranslationTaskModel.user_id == current_user.id,
+    ).update({TranslationTaskModel.folder_id: None})
     db.delete(folder)
     db.commit()
     return {"deleted": True}
 
 
 @app.delete("/api/tasks/{task_id}")
-def delete_task(task_id: str, db: Session = Depends(get_db)) -> Dict[str, bool]:
+def delete_task(
+    task_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, bool]:
     """删除一条历史翻译记录（保留磁盘上的原始论文文件）。"""
-    task = db.get(TranslationTaskModel, task_id)
+    task = (
+        db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.id == task_id, TranslationTaskModel.user_id == current_user.id)
+        .first()
+    )
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
     db.delete(task)
@@ -749,22 +1404,22 @@ def delete_task(task_id: str, db: Session = Depends(get_db)) -> Dict[str, bool]:
     return {"deleted": True}
 
 
-@app.get("/api/tasks/{task_id}/pdf/{kind}")
+@app.api_route("/api/tasks/{task_id}/pdf/{kind}", methods=["GET", "HEAD"])
 def get_translated_pdf(
-    task_id: str, kind: str, db: Session = Depends(get_db)
+    task_id: str,
+    kind: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> FileResponse:
     """
-    内联流式返回 PDF 文件供前端 <iframe> 实时预览：
-    - kind = "original" -> 原始英文 PDF（用于重启应用后恢复上次任务、或打开历史记录）
-    - kind = "dual"     -> 双语对照版 PDF
-    - kind = "mono"     -> 纯中文原版排版 PDF
-
-    关键修复：
-    不传 FileResponse 的 `filename` 参数，并显式设置 `Content-Disposition: inline`。
-    之前传了 filename 会导致 FastAPI 自动附带 `attachment` 响应头，
-    Electron 的 <iframe> 遇到 attachment 会触发下载而不是渲染，导致预览白屏！
+    内联流式返回当前用户的 PDF 文件供前端 <iframe> 实时预览或移动端缓存下载：
+    - 严格校验 `task.user_id == current_user.id`，防止跨账号越权下载他人文献。
     """
-    task = db.get(TranslationTaskModel, task_id)
+    task = (
+        db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.id == task_id, TranslationTaskModel.user_id == current_user.id)
+        .first()
+    )
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
 
@@ -781,30 +1436,120 @@ def get_translated_pdf(
     return FileResponse(
         path=target_path,
         media_type="application/pdf",
+        headers={
+            "Content-Disposition": "inline",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+@app.api_route("/api/tasks/{task_id}/analysis/md", methods=["GET", "HEAD"])
+def get_analysis_markdown_file(
+    task_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """下载当前用户某篇论文的 Markdown 精读解析文件。"""
+    task = (
+        db.query(TranslationTaskModel)
+        .filter(TranslationTaskModel.id == task_id, TranslationTaskModel.user_id == current_user.id)
+        .first()
+    )
+    if not task or not task.analysis_json:
+        raise HTTPException(status_code=404, detail="尚未生成论文解析文档")
+    adata = json.loads(task.analysis_json)
+    md_path = adata.get("markdownPath")
+    if not md_path or not Path(md_path).exists():
+        raise HTTPException(status_code=404, detail="解析 Markdown 文件不存在")
+    return FileResponse(
+        path=md_path,
+        media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": "inline"},
     )
 
 
 # ==================== 5. 粘贴文本实时流式翻译（SSE + 本地词库注入） ====================
 
-def _clean_pdf_pasted_text(text: str, preserve_code_layout: bool = False) -> str:
+def _is_code_or_cli_doc(text: str) -> bool:
     """
-    清理从双栏 PDF 复制文字时常见的「行尾连字符断词」和「段内硬换行」：
-    - 如果开启了编程文档模式（preserve_code_layout=True），只要检测到缩进、列对齐空格（>=2空格）、
-      命令行选项（-x / --flag）、冒号小标题、列表符号或代码块，就 100% 保留原始换行与缩进位置，
-      绝不把帮助文档的命令列表揉成一团。
+    精准判断粘贴文本是否真的属于「编程代码 / CLI 命令行 --help 文档」，
+    彻底避免把普通英文文章（含冒号、双空格、项目符号或 PDF 复制导致的单字断行）误判成代码！
     """
     import re
 
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    if preserve_code_layout:
-        # 检测任何结构化/编程文档特征：代码块、缩进行、列对齐多空格、CLI 参数、列表项、Usage:/Commands: 标题
-        if re.search(
-            r"(?m)(^```|^[ \t]{2,}\S|\S[ \t]{2,}\S|^\s*--?[a-zA-Z0-9]|^\s*[$#>*•]\s|:\s*$)",
+    lines = [ln for ln in normalized.split("\n") if ln.strip()]
+    if not lines:
+        return False
+
+    # 1. 明确的 Markdown 代码块
+    if re.search(r"(?m)^```", normalized):
+        return True
+
+    # 2. 明确的 CLI Usage / Options / Commands 帮助文档头
+    if re.search(
+        r"(?im)^\s*(?:usage|synopsis|options|commands|subcommands|flags|arguments)\s*:",
+        normalized,
+    ):
+        return True
+
+    # 3. 统计强代码 / 命令行特征行数（必须至少命中 2 行强特征才认定为编程/命令文档）
+    cli_opt_lines = len(
+        re.findall(r"(?m)^\s*(?:--[a-zA-Z0-9][\w-]*|-[a-zA-Z])(?:\s|,|=|$)", normalized)
+    )
+    if cli_opt_lines >= 2:
+        return True
+
+    # 表格对齐式命令说明行（如 "  checkout    Switch branches"：行首缩进 + 单个命令词 + >=2 空格 + 说明）
+    cli_table_lines = len(
+        re.findall(r"(?m)^[ \t]{2,}[a-zA-Z0-9_\-\.]{2,28}[ \t]{2,}\S+", normalized)
+    )
+    if cli_table_lines >= 2:
+        return True
+
+    # Shell 提示符或典型编程语言语句行
+    code_syntax_lines = len(
+        re.findall(
+            r"(?m)^\s*(?:\$\s+\S|>>>\s+\S|(?:def|class|function|async\s+function|import|from\s+\S+\s+import|const|let|var|export|interface|type|public|private|fn|func|package|return)\s+\S|.*[{};]\s*$|.*=>\s*)",
             normalized,
-        ):
-            # 仅去掉首尾多余空行，保留首行自身的缩进空格！
-            return normalized.strip("\n")
+        )
+    )
+    if code_syntax_lines >= 2:
+        return True
+
+    return False
+
+
+def _clean_pdf_pasted_text(text: str, preserve_code_layout: bool = False) -> str:
+    """
+    清理从双栏 PDF / 网页复制英文文章时常见的「行尾连字符断词」和「逐词/逐行硬换行」：
+    - 仅当文本通过 `_is_code_or_cli_doc` 真正识别为编程代码或 CLI 帮助文档时，才原样保留换行与缩进；
+    - 对于普通英文文章（哪怕复制出来变成了「一个单词一行」），一律智能拼接成自然流畅的段落！
+    """
+    import re
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if preserve_code_layout and _is_code_or_cli_doc(normalized):
+        return normalized.strip("\n")
+
+    # 如果复制的普通英文文章出现了「一个单词一行 + 空行隔开」（常见于 PDF/网页复制异常），先检测并把单字行合并！
+    raw_lines = [ln.strip() for ln in normalized.split("\n")]
+    non_empty = [ln for ln in raw_lines if ln]
+    if len(non_empty) >= 6:
+        short_word_lines = sum(
+            1 for ln in non_empty if len(ln.split()) <= 2 and len(ln) <= 24 and not ln.endswith(":")
+        )
+        # 超过 65% 的非空行都是 1~2 个单词的碎行 -> 说明复制源把每个词都拆成独立行了，合并成自然句子
+        if short_word_lines / len(non_empty) >= 0.65:
+            merged_words: List[str] = []
+            for ln in non_empty:
+                if merged_words and merged_words[-1].endswith("-"):
+                    merged_words[-1] = merged_words[-1][:-1] + ln
+                else:
+                    merged_words.append(ln)
+            joined = " ".join(merged_words)
+            joined = re.sub(r"\s+([,.;:!?])", r"\1", joined)
+            return re.sub(r"\s{2,}", " ", joined).strip()
 
     paragraphs = re.split(r"\n\s*\n", normalized)
     cleaned_paragraphs: List[str] = []
@@ -890,24 +1635,30 @@ def _detect_direction(text: str, requested: str) -> str:
 
 @app.post("/api/translate/text/stream")
 def stream_text_translation(
-    req: TextTranslateReq, db: Session = Depends(get_db)
+    req: TextTranslateReq,
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> StreamingResponse:
     """
     面向「文本快译」页面的实时流式翻译接口（Server-Sent Events）：
-    1. 自动匹配本地 SQLite/MySQL 术语库并注入 DeepSeek Prompt；
-    2. 开启 DeepSeek `stream=True` 逐字吐出译文，前端几乎零等待；
+    1. 自动匹配当前用户本地/云端术语库并注入大模型 Prompt；
+    2. 开启 `stream=True` 逐字吐出译文，前端几乎零等待；
     3. 结束时通过 `stream_options={"include_usage": True}` 返回真实 Token 消耗与花费。
     """
     from openai import OpenAI
     from glossary_engine import build_glossary_prompt_block, match_terms_in_text
     from paper_analyzer import calc_deepseek_cost_rmb
 
+    check_rate_limit(f"text:{current_user.id}:{get_client_ip(request)}", max_calls=60, window_seconds=600)
+
     # 保留首行缩进空格，仅去掉首尾空行，确保复制来的帮助文档行首位置不漂移
     raw_text = (req.text or "").replace("\r\n", "\n").replace("\r", "\n").strip("\n")
     if not raw_text.strip():
         raise HTTPException(status_code=400, detail="待翻译文本不能为空")
 
-    settings = load_settings(db)
+    user_id = current_user.id
+    settings = load_settings(db, user_id=user_id)
     _provider_id, provider_name, api_key, base_url, model = resolve_active_llm_config(settings)
 
     if not api_key:
@@ -922,21 +1673,26 @@ def stream_text_translation(
     )
     direction = _detect_direction(effective_text, req.direction)
 
-    # 加载本地词库并按当前文本精准匹配命中术语
-    all_terms = [r.to_dict() for r in db.query(GlossaryTermModel).all()]
+    # 加载当前用户的词库并按当前文本精准匹配命中术语
+    all_terms = [
+        r.to_dict()
+        for r in db.query(GlossaryTermModel).filter(GlossaryTermModel.user_id == user_id).all()
+    ]
     domain_terms = [
         t for t in all_terms if t.get("domain") in (req.domain, "通用 CS", "编程与开发")
     ]
     matched_terms = match_terms_in_text(effective_text, domain_terms or all_terms)
     glossary_block = build_glossary_prompt_block(matched_terms, max_items=30)
 
-    # 技术文档模式：自动扫描出 CLI 命令、--flag 参数、函数/变量名并强约束大模型原样保留
+    # 智能区分「真实编程/命令行帮助文档」与「普通英文文章」：
+    # 只有真正检测到代码或 CLI 文档特征时，才启用严格逐行对齐约束；普通英文文章一律按流畅自然段落翻译！
+    is_real_code_doc = bool(req.preserveCodeAndCommands and _is_code_or_cli_doc(raw_text))
     protected_tokens = (
-        _extract_protected_code_tokens(effective_text) if req.preserveCodeAndCommands else []
+        _extract_protected_code_tokens(effective_text) if is_real_code_doc else []
     )
     source_line_count = len(effective_text.split("\n"))
     code_guard_block = ""
-    if req.preserveCodeAndCommands:
+    if is_real_code_doc:
         token_list = "、".join(f"`{t}`" for t in protected_tokens) if protected_tokens else "（自动按编程语法识别）"
         code_guard_block = (
             "\n【编程帮助文档保护与逐行原格式对齐规则（必须严格遵守）】\n"
@@ -949,10 +1705,16 @@ def stream_text_translation(
             "- 如果某一行完全是命令、代码或分隔线，请原样照抄该行，确保译文第 N 行与原文第 N 行一一对应。\n"
             f"- 本次自动检测到需原样保留的命令/代码标识：{token_list}\n"
         )
+    elif req.preserveCodeAndCommands:
+        code_guard_block = (
+            "\n【自然文章翻译与零星代码保护规则】\n"
+            "- 当前文本为普通英文文章/学术段落，请翻译为通顺、连贯、自然的简体中文完整段落，切勿逐词或机械换行！\n"
+            "- 若文中偶有反引号代码、函数名、命令行参数或专有技术标识，请保留其英文原样。\n"
+        )
     elif not req.cleanPdfLineBreaks:
         code_guard_block = (
             "\n【排版保留规则】\n"
-            f"- 请保持与原文一致的 {source_line_count} 行结构、空行和缩进位置，不要把多行合并成一行。\n"
+            f"- 请保持与原文一致的段落结构与空行。\n"
         )
 
     if direction == "en2zh":
@@ -975,15 +1737,18 @@ def stream_text_translation(
             f"{glossary_block}"
         )
 
-    # 计算本地缓存唯一指纹：同原文 + 同方向 + 同领域 + 同编程保护模式，命中则直接 0 花费返回！
+    # 计算当前用户隔离的缓存唯一指纹：包含智能代码判定结果，彻底避免命中旧版误判缓存
     cache_key = hashlib.sha256(
-        f"{direction}|{req.domain or '通用 CS'}|{int(req.preserveCodeAndCommands)}|{effective_text}".encode("utf-8")
+        f"v2|{user_id}|{direction}|{req.domain or '通用 CS'}|{int(is_real_code_doc)}|{effective_text}".encode("utf-8")
     ).hexdigest()
 
     if not req.forceRefresh:
         cached = (
             db.query(TextTranslationCacheModel)
-            .filter(TextTranslationCacheModel.cache_key == cache_key)
+            .filter(
+                TextTranslationCacheModel.user_id == user_id,
+                TextTranslationCacheModel.cache_key == cache_key,
+            )
             .first()
         )
         if cached:
@@ -1078,6 +1843,7 @@ def stream_text_translation(
                         log_db.add(
                             TextTranslationLogModel(
                                 id=f"qt-{uuid.uuid4().hex[:10]}",
+                                user_id=user_id,
                                 source_preview=preview,
                                 direction=direction,
                                 domain=req.domain or "通用 CS",
@@ -1092,7 +1858,10 @@ def stream_text_translation(
                     if full_translated.strip():
                         existing_cache = (
                             log_db.query(TextTranslationCacheModel)
-                            .filter(TextTranslationCacheModel.cache_key == cache_key)
+                            .filter(
+                                TextTranslationCacheModel.user_id == user_id,
+                                TextTranslationCacheModel.cache_key == cache_key,
+                            )
                             .first()
                         )
                         if existing_cache:
@@ -1109,6 +1878,7 @@ def stream_text_translation(
                             log_db.add(
                                 TextTranslationCacheModel(
                                     id=f"qtc-{uuid.uuid4().hex[:10]}",
+                                    user_id=user_id,
                                     cache_key=cache_key,
                                     source_text=effective_text,
                                     translated_text=full_translated,
@@ -1157,11 +1927,16 @@ def stream_text_translation(
 
 @app.get("/api/translate/text/history")
 def list_text_translation_history(
-    q: str = "", limit: int = 100, db: Session = Depends(get_db)
+    q: str = "",
+    limit: int = 100,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> List[Dict[str, Any]]:
-    """查询本地持久化的文本快译历史记录（点击可直接加载译文，不重新消耗 API）。"""
-    query = db.query(TextTranslationCacheModel).order_by(
-        TextTranslationCacheModel.last_used_at.desc()
+    """查询当前用户的文本快译历史记录（点击可直接加载译文，不重新消耗 API）。"""
+    query = (
+        db.query(TextTranslationCacheModel)
+        .filter(TextTranslationCacheModel.user_id == current_user.id)
+        .order_by(TextTranslationCacheModel.last_used_at.desc())
     )
     rows = query.limit(max(1, min(limit, 300))).all()
     kw = q.strip().lower()
@@ -1180,10 +1955,20 @@ def list_text_translation_history(
 
 @app.patch("/api/translate/text/history/{item_id}")
 def rename_text_translation_history(
-    item_id: str, req: RenameReq, db: Session = Depends(get_db)
+    item_id: str,
+    req: RenameReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """重命名某条本地文本快译历史记录，方便按自定义名称（如「git checkout 帮助」）快速查找。"""
-    row = db.get(TextTranslationCacheModel, item_id)
+    """重命名当前用户的某条文本快译历史记录。"""
+    row = (
+        db.query(TextTranslationCacheModel)
+        .filter(
+            TextTranslationCacheModel.id == item_id,
+            TextTranslationCacheModel.user_id == current_user.id,
+        )
+        .first()
+    )
     if not row:
         raise HTTPException(status_code=404, detail="缓存记录不存在")
     row.title = (req.title or "").strip()
@@ -1194,9 +1979,18 @@ def rename_text_translation_history(
 
 @app.delete("/api/translate/text/history/{item_id}")
 def delete_text_translation_history(
-    item_id: str, db: Session = Depends(get_db)
+    item_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, bool]:
-    row = db.get(TextTranslationCacheModel, item_id)
+    row = (
+        db.query(TextTranslationCacheModel)
+        .filter(
+            TextTranslationCacheModel.id == item_id,
+            TextTranslationCacheModel.user_id == current_user.id,
+        )
+        .first()
+    )
     if not row:
         raise HTTPException(status_code=404, detail="缓存记录不存在")
     db.delete(row)
@@ -1205,24 +1999,54 @@ def delete_text_translation_history(
 
 
 @app.get("/api/cache/stats")
-def get_cache_stats_api(db: Session = Depends(get_db)) -> Dict[str, Any]:
-    """查询本地缓存（文本快译记录 + PDF 译文文件）的条数与磁盘空间占用。"""
-    return get_cache_stats(db)
+def get_cache_stats_api(
+    current_user: UserModel = Depends(get_current_user), db: Session = Depends(get_db)
+) -> Dict[str, Any]:
+    """查询当前用户缓存（文本快译记录 + PDF 译文文件）的条数与磁盘空间占用。"""
+    return get_cache_stats(db, user_id=current_user.id)
 
 
 @app.post("/api/cache/cleanup")
 def cleanup_cache_api(
-    req: CacheCleanupReq, db: Session = Depends(get_db)
+    req: CacheCleanupReq,
+    current_user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """手动触发清理过期缓存或清空全部文本快译缓存（永久保留费用统计账单）。"""
+    """手动触发清理当前用户的过期缓存或清空全部文本快译缓存（永久保留费用统计账单）。"""
     return cleanup_expired_cache(
         db,
+        user_id=current_user.id,
         clean_pdf=req.cleanExpiredPdf,
         clear_all_text=req.clearAllText,
     )
 
 
+# ==================== 9. 可选内置前端静态托管（配合服务器已有 Nginx 反代零冲突） ====================
+FRONTEND_DIST_DIR = Path(os.getenv("FRONTEND_DIST_DIR", "/app/frontend-dist"))
+if not LOCAL_SINGLE_USER and FRONTEND_DIST_DIR.exists() and (FRONTEND_DIST_DIR / "index.html").exists():
+    from fastapi.staticfiles import StaticFiles
+
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa_frontend(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API 路径不存在")
+        target = (FRONTEND_DIST_DIR / full_path).resolve()
+        try:
+            target.relative_to(FRONTEND_DIST_DIR.resolve())
+        except ValueError:
+            raise HTTPException(status_code=403, detail="禁止访问")
+        if full_path and target.is_file():
+            return FileResponse(str(target))
+        return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))
+
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("main:app", host="127.0.0.1", port=8765, reload=False)
+    host = os.getenv("BACKEND_HOST", "127.0.0.1")
+    port = int(os.getenv("BACKEND_PORT", "8765") or "8765")
+    uvicorn.run("main:app", host=host, port=port, reload=False)

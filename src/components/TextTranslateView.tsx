@@ -47,6 +47,26 @@ interface TextTranslateViewProps {
   onCostUpdated?: () => void;
 }
 
+/** 与后端一致的轻量前端检测：仅当粘贴内容真的是代码/CLI帮助文档时才启用等宽不折行模式 */
+function looksLikeCodeOrCliDoc(text: string): boolean {
+  const normalized = (text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!normalized.trim()) return false;
+  if (/^```/m.test(normalized)) return true;
+  if (/^\s*(?:usage|synopsis|options|commands|subcommands|flags|arguments)\s*:/im.test(normalized)) {
+    return true;
+  }
+  const cliOptCount = (normalized.match(/^\s*(?:--[a-zA-Z0-9][\w-]*|-[a-zA-Z])(?:\s|,|=|$)/gm) || []).length;
+  if (cliOptCount >= 2) return true;
+  const cliTableCount = (normalized.match(/^[ \t]{2,}[a-zA-Z0-9_\-.]{2,28}[ \t]{2,}\S+/gm) || []).length;
+  if (cliTableCount >= 2) return true;
+  const codeLineCount = (
+    normalized.match(
+      /^\s*(?:\$\s+\S|>>>\s+\S|(?:def|class|function|async\s+function|import|from\s+\S+\s+import|const|let|var|export|interface|type|public|private|fn|func|package|return)\s+\S|.*[{};]\s*$|.*=>\s*)/gm
+    ) || []
+  ).length;
+  return codeLineCount >= 2;
+}
+
 export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
   selectedDomain,
   backendOnline,
@@ -635,11 +655,11 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
                   }
                 }}
                 spellCheck={false}
-                placeholder="直接在这里粘贴命令行 --help 帮助文档、技术手册或英文论文段落（完整保留缩进与位置对齐）……"
+                placeholder="直接在这里粘贴英文文章、论文段落或命令行 --help 帮助文档（自动识别普通文章与代码格式）……"
                 className={`flex-1 w-full p-5 bg-transparent resize-none text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none ${
-                  preserveCodeAndCommands
+                  preserveCodeAndCommands && looksLikeCodeOrCliDoc(sourceText)
                     ? 'font-mono text-[13px] leading-6 whitespace-pre overflow-x-auto'
-                    : 'text-sm leading-7'
+                    : 'text-sm leading-7 whitespace-pre-wrap break-words'
                 }`}
               />
 
@@ -648,11 +668,11 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
                   {sourceText.length} 字符 · {sourceText ? sourceText.split('\n').length : 0} 行
                 </span>
                 <span>
-                  {preserveCodeAndCommands
-                    ? '等宽原格式对齐 · 同步滚动'
+                  {preserveCodeAndCommands && looksLikeCodeOrCliDoc(sourceText)
+                    ? '已识别为编程/命令文档 · 原格式对齐'
                     : cleanPdfBreaks
-                      ? '已开启 PDF 断行自动拼接'
-                      : '保持原始换行'}
+                      ? '普通文章模式 · 自动合并异常断行'
+                      : '普通文章模式 · 保持原换行'}
                 </span>
               </div>
             </div>
@@ -713,9 +733,9 @@ export const TextTranslateView: React.FC<TextTranslateViewProps> = ({
                 ref={targetScrollRef}
                 onScroll={() => handleSyncScroll('right')}
                 className={`flex-1 overflow-y-auto p-5 text-zinc-900 dark:text-zinc-100 select-text ${
-                  preserveCodeAndCommands
+                  preserveCodeAndCommands && looksLikeCodeOrCliDoc(sourceText)
                     ? 'font-mono text-[13px] leading-6 whitespace-pre overflow-x-auto'
-                    : 'text-sm leading-7 whitespace-pre-wrap'
+                    : 'text-sm leading-7 whitespace-pre-wrap break-words'
                 }`}
               >
                 {translatedText ? (

@@ -16,9 +16,15 @@ httpx>=0.27.2
 # 4. PDF 解析、排版与 PDFMathTranslate 核心引擎
 pymupdf>=1.24.10
 pdf2zh>=1.9.6
-# 固定兼容版本，避免新版上游包破坏 pdf2zh/babeldoc 导入
+# 固定兼容版本，避免新版上游包破坏 pdf2zh/babeldoc 导入或触发 pip 大量回溯下载
+gradio==5.1.0
 tencentcloud-sdk-python-tmt<3.1.0
 bitstring<5.0.0
 
 # 5. Excel / 表格批量导入词库支持
 openpyxl>=3.1.0
+
+# 6. 云端多用户认证与 BYOK API Key 加密
+cryptography>=42.0.0
+PyJWT>=2.9.0
+bcrypt>=4.1.0

@@ -166,10 +166,10 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   if (!activePdf) {
     return (
       <div className="flex-1 min-w-0 h-full flex flex-col app-canvas transition-colors duration-200">
-        <header className="app-drag h-14 shrink-0 px-6 flex items-center justify-between bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
+        <header className="app-drag min-h-[3.5rem] shrink-0 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
           <div className="flex items-center gap-2">
             <h1 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">文献翻译</h1>
-            <span className="text-xs text-zinc-400">拖入或选择本地 PDF 文献即可开始翻译</span>
+            <span className="hidden md:inline text-xs text-zinc-400">拖入或选择 PDF 文献即可开始翻译</span>
           </div>
           <div className="app-no-drag flex items-center gap-2">
             <select
@@ -188,13 +188,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition-colors"
             >
               <FolderOpen className="w-3.5 h-3.5" />
-              <span>选择本地 PDF</span>
+              <span>选择 PDF</span>
             </button>
           </div>
         </header>
 
-        <div className="flex-1 flex items-center justify-center p-8">
-          <div className="w-full max-w-lg rounded-3xl border-2 border-dashed border-zinc-300 dark:border-zinc-700 bg-white/85 dark:bg-zinc-900/80 p-10 text-center space-y-5 shadow-sm">
+        <div className="flex-1 flex items-center justify-center p-4 sm:p-8">
+          <div className="w-full max-w-lg rounded-3xl border-2 border-dashed border-zinc-300 dark:border-zinc-700 bg-white/85 dark:bg-zinc-900/80 p-6 sm:p-10 text-center space-y-5 shadow-sm">
             <div className="w-16 h-16 mx-auto rounded-2xl bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center">
               <FileText className="w-8 h-8" />
             </div>
@@ -221,8 +221,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col app-canvas transition-colors duration-200">
-      {/* Unified macOS Toolbar */}
-      <header className="app-drag h-14 shrink-0 px-4 flex items-center justify-between gap-3 bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
+      {/* Unified Responsive Toolbar */}
+      <header className="app-drag min-h-[3.5rem] shrink-0 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 bg-white/85 dark:bg-zinc-900/85 backdrop-blur-md border-b border-zinc-200/80 dark:border-zinc-800">
         {/* Document Title */}
         <div className="app-no-drag flex items-center gap-2 min-w-0">
           <span className="w-6 h-6 rounded-md bg-red-500/15 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
@@ -424,7 +424,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                         onClick={onExportPdf}
                         className="text-blue-600 dark:text-blue-400 hover:underline"
                       >
-                        在 Finder 中打开
+                        下载 / 导出 PDF
                       </button>
                     </div>
                     <iframe
@@ -450,7 +450,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                           />
                         </div>
                         <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono">
-                          进度 {activeTask.progress}% · 首次运行会自动下载版面检测模型（约需 1 分钟）
+                          进度 {activeTask.progress}% · 云端版面检测模型已本地常驻就绪，正在执行原版排版翻译
                         </p>
                       </div>
                     ) : activeTask?.status === 'failed' ? (

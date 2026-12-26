@@ -16,10 +16,12 @@ backend/translator.py — PDFMathTranslate (pdf2zh) + DeepSeek 翻译流水线
 from __future__ import annotations
 
 import os
+import queue
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -29,13 +31,16 @@ import fitz  # PyMuPDF
 from openai import OpenAI
 
 from database import (
+    LOCAL_DEFAULT_USER_ID,
     OUTPUT_DIR,
     GlossaryTermModel,
     SessionLocal,
     TranslationTaskModel,
+    get_user_output_root,
     load_settings,
     rename_task_output_dir_to_chinese,
     resolve_active_llm_config,
+    write_user_log,
 )
 from glossary_engine import (
     build_glossary_prompt_block,
@@ -53,6 +58,152 @@ _REF_HEADING_RE = re.compile(
 _APPENDIX_HEADING_RE = re.compile(
     r"^\s*(?:appendix\b|[A-Z]\s+[A-Z][a-zA-Z\s\-]{3,}|[A-Z]\.\d+\s+)", re.IGNORECASE
 )
+
+
+# ==================== 公平多用户并发 PDF 翻译任务调度器 ====================
+# 说明：
+# - 调用 DeepSeek / 千问等大模型 API 本身是网络 I/O，支持无限并发；
+# - 需要限流保护的是云服务器本地 CPU 与内存上的 pdf2zh 版面检测模型（每个进程约占 1 核 CPU、450~650MB 内存）；
+# - 2核2G + 5G Swap 服务器默认开启 2 路并发（可在 Mac 控制台热调整 1~8 路，无需重启）；
+# - 采用「按用户公平轮询」：即使 A 用户一口气传了 5 篇，B 用户刚传的论文也会立刻优先插到下一个空闲并发槽执行，绝不会被堵死！
+MAX_TRANSLATE_WORKERS = max(1, min(8, int(os.getenv("MAX_TRANSLATE_WORKERS", "2") or "2")))
+_WORKER_POOL_CAP = 8
+
+_queue_lock = threading.Lock()
+_queue_cond = threading.Condition(_queue_lock)
+# 待处理队列元素：(task_id, user_id)
+_pending_entries: List[Tuple[str, str]] = []
+# 正在执行的任务：task_id -> user_id
+_active_tasks: Dict[str, str] = {}
+_spawned_workers = 0
+
+
+def get_max_translate_workers() -> int:
+    with _queue_lock:
+        return MAX_TRANSLATE_WORKERS
+
+
+def set_max_translate_workers(count: int) -> int:
+    """支持在 Mac 控制台热修改最大 PDF 并发翻译数（1~8），立刻生效无需重启服务。"""
+    global MAX_TRANSLATE_WORKERS
+    clamped = max(1, min(_WORKER_POOL_CAP, int(count)))
+    with _queue_cond:
+        MAX_TRANSLATE_WORKERS = clamped
+        _ensure_workers_locked()
+        _queue_cond.notify_all()
+    _refresh_waiting_stages()
+    return clamped
+
+
+def _refresh_waiting_stages() -> None:
+    """更新所有排队任务的提示文字（展示前方等待篇数与当前服务器并发度）。"""
+    with _queue_lock:
+        snapshot = [tid for tid, _ in _pending_entries]
+        active_count = len(_active_tasks)
+        max_w = MAX_TRANSLATE_WORKERS
+    for idx, tid in enumerate(snapshot):
+        pos = idx + 1
+        msg = (
+            f"排队中（前方还有 {pos} 篇待处理，当前 {active_count}/{max_w} 并发运行中，完成后自动开始）..."
+            if active_count >= max_w
+            else "即将开始翻译..."
+        )
+        _update_task(tid, status="queued", stage=msg)
+
+
+def _pick_fair_next_entry_locked() -> Optional[Tuple[str, str]]:
+    """按用户公平调度：优先挑选当前正在运行任务数最少的用户的最早一篇，防止单用户霸占队列。"""
+    if not _pending_entries:
+        return None
+    active_by_user: Dict[str, int] = {}
+    for uid in _active_tasks.values():
+        active_by_user[uid] = active_by_user.get(uid, 0) + 1
+
+    best_idx = 0
+    best_load = active_by_user.get(_pending_entries[0][1], 0)
+    for i, (_tid, uid) in enumerate(_pending_entries):
+        load = active_by_user.get(uid, 0)
+        if load < best_load:
+            best_load = load
+            best_idx = i
+            if best_load == 0:
+                break
+    return _pending_entries.pop(best_idx)
+
+
+def _worker_loop() -> None:
+    while True:
+        with _queue_cond:
+            while not _pending_entries or len(_active_tasks) >= MAX_TRANSLATE_WORKERS:
+                _queue_cond.wait()
+            entry = _pick_fair_next_entry_locked()
+            if not entry:
+                continue
+            task_id, user_id = entry
+            _active_tasks[task_id] = user_id
+
+        _refresh_waiting_stages()
+        try:
+            run_translation_pipeline(task_id)
+        except Exception:
+            pass
+        finally:
+            with _queue_cond:
+                _active_tasks.pop(task_id, None)
+                _queue_cond.notify_all()
+            _refresh_waiting_stages()
+
+
+def _ensure_workers_locked() -> None:
+    global _spawned_workers
+    target = max(MAX_TRANSLATE_WORKERS, 2)
+    while _spawned_workers < target:
+        _spawned_workers += 1
+        t = threading.Thread(
+            target=_worker_loop,
+            name=f"pdf-translate-worker-{_spawned_workers}",
+            daemon=True,
+        )
+        t.start()
+
+
+def ensure_translation_workers_started() -> None:
+    """幂等启动后台公平并发翻译线程池。"""
+    with _queue_cond:
+        _ensure_workers_locked()
+
+
+def enqueue_translation(task_id: str, user_id: str = LOCAL_DEFAULT_USER_ID) -> int:
+    """
+    将 PDF 翻译任务放入公平并发队列，返回前方等待任务数（0 表示马上并发执行）。
+    """
+    with _queue_cond:
+        _ensure_workers_locked()
+        active_cnt = len(_active_tasks)
+        pending_cnt = len(_pending_entries)
+        max_w = MAX_TRANSLATE_WORKERS
+        _pending_entries.append((task_id, user_id or LOCAL_DEFAULT_USER_ID))
+        _queue_cond.notify_all()
+
+    will_wait = active_cnt >= max_w
+    ahead = (pending_cnt + 1) if will_wait else 0
+    if will_wait:
+        _update_task(
+            task_id,
+            status="queued",
+            stage=f"排队中（当前 {active_cnt}/{max_w} 篇并发翻译中，前方还有 {ahead} 篇，完成后自动开始）...",
+        )
+    return ahead
+
+
+def get_queue_status() -> Dict[str, int]:
+    """返回当前翻译队列的活跃数、排队数与最大并发度，供前端或运维接口监控。"""
+    with _queue_lock:
+        return {
+            "active": len(_active_tasks),
+            "queued": len(_pending_entries),
+            "maxWorkers": MAX_TRANSLATE_WORKERS,
+        }
 
 
 def test_deepseek_connection(
@@ -334,17 +485,19 @@ def run_analysis_for_task(task_id: str) -> None:
         task = db.get(TranslationTaskModel, task_id)
         if not task:
             return
+        user_id = task.user_id or LOCAL_DEFAULT_USER_ID
         input_path = task.input_path
+        user_out_root = get_user_output_root(user_id)
         existing_out_dir = (
             Path(task.output_mono_path).parent
             if task.output_mono_path and Path(task.output_mono_path).parent.exists()
             else (
                 Path(task.output_dual_path).parent
                 if task.output_dual_path and Path(task.output_dual_path).parent.exists()
-                else (OUTPUT_DIR / task_id)
+                else (user_out_root / task_id)
             )
         )
-        settings = load_settings(db)
+        settings = load_settings(db, user_id=user_id)
 
     provider_id, provider_name, api_key, base_url, model = resolve_active_llm_config(settings)
     model_display = f"{provider_name} · {model}"
@@ -383,6 +536,14 @@ def run_analysis_for_task(task_id: str) -> None:
             analysis_status="failed",
             analysis_json=_json.dumps({"error": str(exc)}, ensure_ascii=False),
         )
+        write_user_log(
+            level="ERROR",
+            category="analysis",
+            summary=f"论文精读解析失败：{str(exc)[:180]}",
+            detail=f"task_id={task_id}\nmodel={model_display}\nerror={exc}",
+            user_id=user_id,
+            task_id=task_id,
+        )
 
 
 def run_translation_pipeline(task_id: str) -> None:
@@ -393,11 +554,16 @@ def run_translation_pipeline(task_id: str) -> None:
         task = db.get(TranslationTaskModel, task_id)
         if not task:
             return
+        user_id = task.user_id or LOCAL_DEFAULT_USER_ID
         input_path = task.input_path
         file_name = task.file_name
         domain = task.domain
-        settings = load_settings(db)
-        glossary_rows = db.query(GlossaryTermModel).all()
+        settings = load_settings(db, user_id=user_id)
+        glossary_rows = (
+            db.query(GlossaryTermModel)
+            .filter(GlossaryTermModel.user_id == user_id)
+            .all()
+        )
         glossary = [row.to_dict() for row in glossary_rows]
 
     provider_id, provider_name, api_key, base_url, model = resolve_active_llm_config(settings)
@@ -466,12 +632,16 @@ def run_translation_pipeline(task_id: str) -> None:
             if auto_terms:
                 with SessionLocal() as db:
                     existing_en = {
-                        r.en.lower() for r in db.query(GlossaryTermModel.en).all()
+                        r.en.lower()
+                        for r in db.query(GlossaryTermModel.en)
+                        .filter(GlossaryTermModel.user_id == user_id)
+                        .all()
                     }
                     for item in auto_terms:
                         if item["en"].lower() not in existing_en:
                             new_row = GlossaryTermModel(
                                 id=f"auto-{uuid.uuid4().hex[:8]}",
+                                user_id=user_id,
                                 en=item["en"],
                                 zh=item["zh"],
                                 strategy=item["strategy"],
@@ -500,7 +670,7 @@ def run_translation_pipeline(task_id: str) -> None:
         )
 
         # ---------------- 阶段 3：调用 PDFMathTranslate (pdf2zh) ----------------
-        task_output_dir = OUTPUT_DIR / task_id
+        task_output_dir = get_user_output_root(user_id) / task_id
         task_output_dir.mkdir(parents=True, exist_ok=True)
 
         # DeepSeek 官方地址用 -s deepseek；豆包/通义千问/智谱/Kimi/OpenAI/自定义均走通用 OpenAI 兼容协议 (-s openai)
@@ -543,6 +713,10 @@ def run_translation_pipeline(task_id: str) -> None:
             env["OPENAI_BASE_URL"] = base_url
             env["OPENAI_MODEL"] = model
         env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+        # 若服务器本地已缓存 ONNX 版面检测模型，强制开启离线模式跳过联网校验，消除启动等待
+        local_onnx = Path.home() / ".cache" / "babeldoc" / "models" / "doclayout_yolo_docstructbench_imgsz1024.onnx"
+        if local_onnx.exists() and local_onnx.stat().st_size > 10 * 1024 * 1024:
+            env["HF_HUB_OFFLINE"] = "1"
 
         proc = subprocess.run(
             cmd,
@@ -553,8 +727,28 @@ def run_translation_pipeline(task_id: str) -> None:
         )
 
         if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or "未知错误")[-600:]
-            raise RuntimeError(f"PDFMathTranslate 执行失败：{err_tail}")
+            raw_output = (proc.stderr or proc.stdout or "").strip()
+            if proc.returncode == -15 or proc.returncode == 143:
+                reason = "翻译进程被系统中断（服务器当时正在更新重启），请直接重新翻译即可"
+            elif proc.returncode == -9 or proc.returncode == 137:
+                reason = "翻译进程因瞬时内存超限被系统终止 (SIGKILL)，请稍后重试或换较小 PDF"
+            elif raw_output:
+                reason = raw_output[-600:]
+            else:
+                reason = f"进程异常退出 (exit_code={proc.returncode}，无标准错误输出)"
+            write_user_log(
+                level="ERROR",
+                category="translate",
+                summary=f"文献翻译子进程失败：《{file_name}》({reason[:140]})",
+                detail=(
+                    f"file={file_name}\nmodel={model_display}\nreturncode={proc.returncode}\n"
+                    f"--- STDERR ---\n{(proc.stderr or '')[-2500:]}\n"
+                    f"--- STDOUT ---\n{(proc.stdout or '')[-1500:]}"
+                ),
+                user_id=user_id,
+                task_id=task_id,
+            )
+            raise RuntimeError(f"PDFMathTranslate 执行失败：{reason}")
 
         # ---------------- 阶段 4：定位输出文件 & 还原混合页参考文献区域 ----------------
         stem = Path(input_path).stem
@@ -585,6 +779,14 @@ def run_translation_pipeline(task_id: str) -> None:
             output_mono_path=str(mono_pdf) if mono_pdf.exists() else None,
             duration=elapsed,
         )
+        write_user_log(
+            level="INFO",
+            category="translate",
+            summary=f"文献翻译成功：《{file_name}》（{total_pages} 页，耗时 {elapsed}）",
+            detail=f"model={model_display} | cost={est_cost} | skipped_ref_pages={len(pure_ref_pages)}",
+            user_id=user_id,
+            task_id=task_id,
+        )
 
         # 如果用户在设置中开启了「翻译时自动生成论文解析」，顺带生成 CCF 2026 评级与精读报告并按中文标题重命名输出文件夹；
         # 否则单独把论文题目翻译成中文，作为译文输出文件夹名。
@@ -601,12 +803,24 @@ def run_translation_pipeline(task_id: str) -> None:
             _apply_chinese_output_folder(task_id, zh_title)
 
     except Exception as exc:
+        import traceback as _tb
+
+        err_msg = str(exc) or "未知错误"
         _update_task(
             task_id,
             status="failed",
             stage="翻译失败",
-            error_message=str(exc),
+            error_message=err_msg,
         )
+        if not err_msg.startswith("PDFMathTranslate 执行失败："):
+            write_user_log(
+                level="ERROR",
+                category="translate",
+                summary=f"文献翻译异常：《{file_name}》({err_msg[:140]})",
+                detail=_tb.format_exc(),
+                user_id=user_id,
+                task_id=task_id,
+            )
     finally:
         if prompt_file and prompt_file.exists():
             prompt_file.unlink(missing_ok=True)

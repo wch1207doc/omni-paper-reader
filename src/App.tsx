@@ -11,19 +11,39 @@
  */
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, FileUp } from 'lucide-react';
-import { api } from './api/client';
+import {
+  api,
+  clearAuthToken,
+  getApiBase,
+  getAuthToken,
+  isElectronEnv,
+  onUnauthorized,
+} from './api/client';
+import {
+  openOrShareRemoteFile,
+  registerAndroidBackHandler,
+  syncNativeStatusBar,
+} from './utils/nativeBridge';
+import { APP_VERSION, hasNewerVersion } from './version';
+import { AccountView } from './components/AccountView';
+import { AuthView } from './components/AuthView';
 import { CostsView } from './components/CostsView';
 import { GlossaryView } from './components/GlossaryView';
 import { LibraryView } from './components/LibraryView';
+import { MobileNav } from './components/MobileNav';
+import { MoreView } from './components/MoreView';
+import { PullToRefresh } from './components/PullToRefresh';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { TasksView } from './components/TasksView';
 import { TextTranslateView } from './components/TextTranslateView';
+import { UpdateModal } from './components/UpdateModal';
 import { WorkspaceView } from './components/WorkspaceView';
 import { INITIAL_GLOSSARY, INITIAL_SETTINGS } from './data/mockData';
 import {
   ActivePdfDocument,
   AppSettings,
+  AuthUser,
   CacheStats,
   CostSummary,
   FolderColor,
@@ -96,6 +116,34 @@ export default function App() {
   const [selectedDomain, setSelectedDomain] = useState<GlossaryDomain>('NLP & LLM');
 
   const [backendOnline, setBackendOnline] = useState(false);
+  // 全端云同步与多用户鉴权状态（Mac 本地单机模式 requireAuth=false，阿里云端多用户模式 requireAuth=true）
+  const [serverUrl, setServerUrl] = useState<string>(() => getApiBase());
+  const [serverMode, setServerMode] = useState<'local' | 'cloud'>(() =>
+    getApiBase().startsWith('http://127.0.0.1') || getApiBase().startsWith('http://localhost')
+      ? 'local'
+      : 'cloud'
+  );
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [needsAuth, setNeedsAuth] = useState(false);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const lastAutoSyncTsRef = useRef<number>(0);
+  const [bootstrapVersion, setBootstrapVersion] = useState(0);
+
+  // 客户端版本更新检测状态（每次打开静默检查，无更新不打扰，有更新弹窗提醒）
+  const [latestServerVersion, setLatestServerVersion] = useState<string>(APP_VERSION);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updatePrompt, setUpdatePrompt] = useState<{
+    version: string;
+    releaseNotes?: string;
+    downloadUrl?: string;
+    platformDownloads?: { android?: string; mac?: string; win?: string };
+  } | null>(null);
+  const startupUpdateCheckedRef = useRef(false);
+
+  // 跨平台浏览器/移动端/云端 PDF 文件选择器（用于非本地磁盘直读时的 Multipart 上传）
+  const pdfFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingUploadFolderIdRef = useRef<string | null>(null);
+
   const [glossary, setGlossary] = useState<GlossaryTerm[]>(INITIAL_GLOSSARY);
   const [tasks, setTasks] = useState<TranslationTask[]>([]);
   const [folders, setFolders] = useState<PaperFolder[]>([]);
@@ -135,6 +183,7 @@ export default function App() {
 
   const applyDarkClass = (isDark: boolean) => {
     document.documentElement.classList.toggle('dark', isDark);
+    syncNativeStatusBar(isDark);
   };
 
   // 1. 同步 macOS 原生深浅色主题
@@ -179,16 +228,78 @@ export default function App() {
     localStorage.setItem(COLOR_THEME_STORAGE_KEY, theme);
   }, [settings.colorTheme]);
 
-  // 2. 启动后连接本地 Python FastAPI 后端，自动恢复上次执行的任务
+  // 1.8 注册全局 401 登录过期监听器（云端令牌失效时自动切回登录界面）
+  useEffect(() => {
+    return onUnauthorized(() => {
+      clearAuthToken();
+      setCurrentUser(null);
+      setNeedsAuth(true);
+    });
+  }, []);
+
+  // 1.9 注册 Android 返回键处理（vivo Pad 6 Pro 侧滑返回优先回到文献库，避免误退 App）
+  useEffect(() => {
+    return registerAndroidBackHandler(() => {
+      if (activeTab !== 'library') {
+        setActiveTab('library');
+        return true;
+      }
+      return false;
+    });
+  }, [activeTab]);
+
+  // 2. 启动后连接本地或云端 FastAPI 后端，自动探测模式（单机 / 云端多用户）并拉取数据
   useEffect(() => {
     let cancelled = false;
     let retries = 0;
 
     const bootstrapFromBackend = async () => {
       try {
-        await api.checkHealth();
+        const sysInfo = await api.fetchSystemInfo();
         if (cancelled) return;
         setBackendOnline(true);
+        setServerMode(sysInfo.mode);
+
+        // 启动时静默检查版本：无更新完全静默，有新版本自动弹出更新提醒
+        if (sysInfo.appVersion) {
+          setLatestServerVersion(sysInfo.appVersion);
+          if (!startupUpdateCheckedRef.current) {
+            startupUpdateCheckedRef.current = true;
+            if (hasNewerVersion(sysInfo.appVersion, APP_VERSION)) {
+              setUpdatePrompt({
+                version: sysInfo.appVersion,
+                releaseNotes: sysInfo.releaseNotes,
+                downloadUrl: sysInfo.downloadUrl,
+                platformDownloads: sysInfo.platformDownloads,
+              });
+            }
+          }
+        }
+
+        // 云端多用户模式：先校验登录令牌，未登录或令牌失效则展示 AuthView
+        if (sysInfo.requireAuth) {
+          const token = getAuthToken();
+          if (!token) {
+            setCurrentUser(null);
+            setNeedsAuth(true);
+            return;
+          }
+          try {
+            const me = await api.fetchMe();
+            if (cancelled) return;
+            setCurrentUser(me.user);
+            setNeedsAuth(false);
+          } catch {
+            if (cancelled) return;
+            clearAuthToken();
+            setCurrentUser(null);
+            setNeedsAuth(true);
+            return;
+          }
+        } else {
+          setCurrentUser(null);
+          setNeedsAuth(false);
+        }
 
         const [
           remoteGlossary,
@@ -211,6 +322,22 @@ export default function App() {
 
         setGlossary(remoteGlossary);
         setSettings(remoteSettings);
+        // 自动应用云端同步的深浅色外观偏好（跨端一致）
+        if (remoteSettings.themeMode) {
+          setThemeMode(remoteSettings.themeMode);
+          if (window.scholarflow) {
+            window.scholarflow
+              .setTheme(remoteSettings.themeMode)
+              .then((st) => applyDarkClass(st.shouldUseDarkColors))
+              .catch(() => {});
+          } else {
+            const isDark =
+              remoteSettings.themeMode === 'dark' ||
+              (remoteSettings.themeMode === 'system' &&
+                window.matchMedia('(prefers-color-scheme: dark)').matches);
+            applyDarkClass(isDark);
+          }
+        }
         setTasks(remoteTasks);
         setCostSummary(remoteCosts);
         if (remoteCache) setCacheStats(remoteCache);
@@ -228,9 +355,13 @@ export default function App() {
           })
           .catch(() => {});
       } catch {
-        if (!cancelled && retries < 12) {
+        // 五端统一逻辑：弱网快速重试 2 次，失败时温和提示检查网络
+        if (!cancelled && retries < 2) {
           retries += 1;
           window.setTimeout(bootstrapFromBackend, 1000);
+        } else if (!cancelled) {
+          setBackendOnline(false);
+          showToast('连接云端服务器失败，请检查网络连接后重试');
         }
       }
     };
@@ -239,7 +370,199 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [bootstrapVersion, serverUrl]);
+
+  // 设置页主动点击「检查更新」（有更新弹出详情弹窗，无更新清晰提示已是最新版）
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const info = await api.fetchAppVersion();
+      if (info.version) {
+        setLatestServerVersion(info.version);
+      }
+      if (hasNewerVersion(info.version, APP_VERSION)) {
+        setUpdatePrompt({
+          version: info.version,
+          releaseNotes: info.releaseNotes,
+          downloadUrl: info.downloadUrl,
+          platformDownloads: info.platformDownloads,
+        });
+      } else {
+        showToast(`当前已是最新版本（v${APP_VERSION}）`);
+      }
+    } catch (err) {
+      showToast(`检查更新失败：${(err as Error).message}`);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  // 全量云端数据刷新（供手机/平板下拉刷新、桌面一键同步按钮、以及切回前台自动同步共用）
+  const refreshAllData = async (silent = false) => {
+    if (!backendOnline || needsAuth) return;
+    setSyncingAll(true);
+    try {
+      const [
+        remoteGlossary,
+        remoteSettings,
+        remoteTasks,
+        remoteCosts,
+        remoteCache,
+        remoteFolders,
+        remoteTextHistory,
+        remoteMe,
+      ] = await Promise.all([
+        api.fetchGlossary(),
+        api.fetchSettings(),
+        api.fetchTasks(),
+        api.fetchCostSummary(),
+        api.fetchCacheStats().catch(() => null),
+        api.fetchFolders().catch(() => []),
+        api.fetchTextHistory().catch(() => []),
+        api.fetchMe().catch(() => null),
+      ]);
+
+      setGlossary(remoteGlossary);
+      setSettings(remoteSettings);
+      if (remoteSettings.themeMode) {
+        setThemeMode(remoteSettings.themeMode);
+        if (window.scholarflow) {
+          window.scholarflow
+            .setTheme(remoteSettings.themeMode)
+            .then((st) => applyDarkClass(st.shouldUseDarkColors))
+            .catch(() => {});
+        } else {
+          const isDark =
+            remoteSettings.themeMode === 'dark' ||
+            (remoteSettings.themeMode === 'system' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          applyDarkClass(isDark);
+        }
+      }
+      setTasks(remoteTasks);
+      setCostSummary(remoteCosts);
+      if (remoteCache) setCacheStats(remoteCache);
+      setFolders(remoteFolders);
+      setTextHistory(remoteTextHistory);
+      if (remoteMe?.user) setCurrentUser(remoteMe.user);
+      lastAutoSyncTsRef.current = Date.now();
+
+      api
+        .fetchDeepSeekBalance()
+        .then((b) => {
+          if (b.ok && b.balance !== null) {
+            setDeepseekBalance(b.balance);
+            setDeepseekCurrency(b.currency || 'CNY');
+          }
+        })
+        .catch(() => {});
+
+      if (!silent) {
+        showToast('已同步最新云端数据（文献、文件夹、词库、历史与设置）');
+      }
+    } catch (err) {
+      if (!silent) {
+        showToast(`同步刷新失败：${(err as Error).message}`);
+      }
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
+  // 切回前台时自动静默刷新（15 秒节流，在电脑操作完拿起手机/平板打开即可自动拿到最新数据）
+  useEffect(() => {
+    if (!backendOnline || needsAuth) return;
+    const triggerAutoSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastAutoSyncTsRef.current < 15000) return;
+      lastAutoSyncTsRef.current = now;
+      refreshAllData(true);
+    };
+    window.addEventListener('focus', triggerAutoSync);
+    document.addEventListener('visibilitychange', triggerAutoSync);
+    return () => {
+      window.removeEventListener('focus', triggerAutoSync);
+      document.removeEventListener('visibilitychange', triggerAutoSync);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendOnline, needsAuth]);
+
+  // 精准在线心跳（每 30 秒发送一次轻量心跳；主动退出立刻离线，直接关窗最多 90 秒内精准离线）
+  useEffect(() => {
+    if (!backendOnline || needsAuth || serverMode !== 'cloud') return;
+    const sendBeat = () => {
+      if (document.visibilityState === 'hidden') return;
+      api.heartbeat().catch(() => {});
+    };
+    sendBeat();
+    const timer = window.setInterval(sendBeat, 30000);
+    return () => window.clearInterval(timer);
+  }, [backendOnline, needsAuth, serverMode]);
+
+  // 桌面端鼠标右键菜单「刷新最新云端数据」事件监听
+  useEffect(() => {
+    if (!window.scholarflow?.onRequestRefresh) return;
+    return window.scholarflow.onRequestRefresh(() => {
+      refreshAllData(false);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendOnline, needsAuth]);
+
+  // 执行退出登录（先通知云端立刻将该设备标为离线，再清理本地令牌，控制台在线人数 0 秒同步）
+  const performLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // 即使弱网失败也照常完成本地登出
+    }
+    clearAuthToken();
+    setCurrentUser(null);
+    setTasks([]);
+    setFolders([]);
+    setTextHistory([]);
+    setActivePdf(null);
+    setActiveTab('library');
+    setNeedsAuth(true);
+    showToast('已安全退出当前账号（云端在线状态已同步下线）');
+  };
+
+  // 退出 / 更换账号（带二次确认，防止误触）
+  const handleRequestLogout = () => {
+    setConfirmDialog({
+      title: '确认退出当前账号？',
+      message: `确定要退出账号「${currentUser?.username || '当前账号'}」吗？退出后你的云端文献、词库与个人设置都会安全保留，可随时重新登录或切换其他账号。`,
+      confirmLabel: '确认退出账号',
+      onConfirm: () => {
+        performLogout();
+      },
+    });
+  };
+
+  // 永久注销账号（输入密码后再经高危二次确认弹窗双重把关）
+  const handleRequestDeleteAccount = (password: string) => {
+    setConfirmDialog({
+      title: '最终确认：永久注销此账号？',
+      message: `确定要永久注销账号「${currentUser?.username || ''}」并彻底删除云端全部文献、译文 PDF、词库、文件夹与加密保存的 API Key 吗？此操作绝对不可撤销！`,
+      confirmLabel: '确认永久注销',
+      onConfirm: async () => {
+        try {
+          await api.deleteAccount(password);
+          clearAuthToken();
+          setCurrentUser(null);
+          setTasks([]);
+          setFolders([]);
+          setTextHistory([]);
+          setActivePdf(null);
+          setActiveTab('library');
+          setNeedsAuth(true);
+          showToast('账号已永久注销，云端所有个人数据已彻底清空');
+        } catch (err) {
+          showToast(`注销失败：${(err as Error).message}`);
+        }
+      },
+    });
+  };
 
   // 3. 当有任务处于翻译中或论文解析生成中时，定时轮询后端进度
   useEffect(() => {
@@ -356,6 +679,12 @@ export default function App() {
         (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
       applyDarkClass(isDark);
     }
+    // 同步深浅色偏好到云端，保证手机/平板/电脑外观一致
+    const nextSettings: AppSettings = { ...settings, themeMode: mode };
+    setSettings(nextSettings);
+    if (backendOnline) {
+      api.saveSettings(nextSettings).catch(() => {});
+    }
   };
 
   // 统一的 PDF 挂载与翻译入口：
@@ -388,10 +717,61 @@ export default function App() {
     await startTranslationForFile(opened.filePath, opened.fileName);
   };
 
-  // 导入本地 PDF（支持在「文献管理库」某个文件夹内导入并自动归档）
+  // 全平台通用云端 PDF 上传并翻译（支持 iPhone / vivo Pad 6 Pro / 浏览器 / Mac 连云端）
+  const uploadPdfFileToServer = async (file: File, folderId: string | null = null) => {
+    if (!file.name.toLowerCase().endsWith('.pdf')) {
+      showToast('请选择 PDF 格式的文献文件（.pdf）');
+      return;
+    }
+    if (file.size > 25 * 1024 * 1024) {
+      showToast('单篇云端上传文献请控制在 25 MB 以内，以保证 2C2G 服务器稳定运行');
+      return;
+    }
+    if (!backendOnline) {
+      showToast('服务器尚未就绪，请稍候重试');
+      return;
+    }
+    if (!activeApiKey) {
+      setActiveTab('settings');
+      showToast(`请先在「引擎设置」中填入 ${activeProviderName} 的 API Key`);
+      return;
+    }
+
+    showToast(`正在上传「${file.name}」到云端并加入翻译队列...`);
+    try {
+      const createdTask = await api.uploadPdfAndTranslate(file, selectedDomain, folderId);
+      localStorage.setItem(LAST_TASK_STORAGE_KEY, createdTask.id);
+      setTasks((prev) =>
+        prev.some((t) => t.id === createdTask.id)
+          ? prev.map((t) => (t.id === createdTask.id ? createdTask : t))
+          : [createdTask, ...prev]
+      );
+      setActivePdf(buildActivePdfFromTask(createdTask));
+      setActiveTab('workspace');
+      if (createdTask.fromCache) {
+        showToast(`云端已有「${createdTask.fileName}」译文，已直接秒开（0 花费）`);
+      } else {
+        showToast(`已上传并开始翻译「${createdTask.fileName}」，多端文献库将自动同步！`);
+      }
+    } catch (err) {
+      showToast(`上传或发起翻译失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleWebPdfInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const targetFolder = pendingUploadFolderIdRef.current;
+    pendingUploadFolderIdRef.current = null;
+    await uploadPdfFileToServer(file, targetFolder);
+  };
+
+  // 导入 PDF（Mac 单机模式走原生磁盘直读；云端模式 / 平板 / 手机自动走标准文件上传）
   const handleImportPdfToFolder = async (folderId: string | null) => {
-    if (!window.scholarflow) {
-      showToast('请在 Electron 桌面窗口中使用原生文件导入');
+    if (serverMode === 'cloud' || !isElectronEnv() || !window.scholarflow) {
+      pendingUploadFolderIdRef.current = folderId;
+      pdfFileInputRef.current?.click();
       return;
     }
     const opened = await window.scholarflow.openPdfDialog();
@@ -548,7 +928,28 @@ export default function App() {
       showToast('无法读取拖入的 PDF 文件，请检查文件是否存在');
       return;
     }
+    if (serverMode === 'cloud') {
+      const f = new File([new Uint8Array(opened.bytes)], opened.fileName, {
+        type: 'application/pdf',
+      });
+      await uploadPdfFileToServer(f, null);
+      return;
+    }
     await mountOpenedPdf(opened, true);
+  };
+
+  const handleDroppedFileRef = useRef<(file: File) => Promise<void>>(async () => {});
+  handleDroppedFileRef.current = async (file: File) => {
+    if (serverMode === 'cloud' || !window.scholarflow) {
+      await uploadPdfFileToServer(file, null);
+      return;
+    }
+    const localPath = window.scholarflow.getPathForFile(file);
+    if (localPath) {
+      await handleDroppedPathRef.current(localPath);
+      return;
+    }
+    showToast('无法获取拖入文件的本地路径，请使用右上角「导入 PDF」');
   };
 
   // 5. 全局文件拖拽监听（拖入任意 PDF 文件松手即自动开始翻译）
@@ -594,14 +995,7 @@ export default function App() {
         return;
       }
 
-      if (window.scholarflow) {
-        const localPath = window.scholarflow.getPathForFile(file);
-        if (localPath) {
-          await handleDroppedPathRef.current(localPath);
-          return;
-        }
-      }
-      showToast('无法获取拖入文件的本地路径，请使用右上角「导入 PDF」');
+      await handleDroppedFileRef.current(file);
     };
 
     window.addEventListener('dragenter', onDragEnter);
@@ -798,7 +1192,21 @@ export default function App() {
       : { path: activePdf.outputMonoPath, suffix: '_中文译文.pdf' };
 
     const chosen = primary.path ? primary : fallback;
-    if (!chosen.path || !window.scholarflow) {
+
+    // 云端模式或手机/平板端：下载缓存并调起系统阅读器/分享面板，或在浏览器直接打开
+    if (serverMode === 'cloud' || !window.scholarflow) {
+      if (!activePdf.taskId || (!activePdf.outputMonoPath && !activePdf.outputDualPath)) {
+        showToast('当前尚未生成译文 PDF，请先等待翻译完成');
+        return;
+      }
+      const kind = preferMono && activePdf.outputMonoPath ? 'mono' : activePdf.outputDualPath ? 'dual' : 'mono';
+      const url = api.getTaskPdfUrl(activePdf.taskId, kind);
+      const stem = activePdf.fileName.replace(/\.pdf$/i, '');
+      await openOrShareRemoteFile(url, `${stem}${chosen.suffix}`, '.pdf', showToast);
+      return;
+    }
+
+    if (!chosen.path) {
       showToast('当前尚未生成译文 PDF，请先点击「开始翻译此文献」');
       return;
     }
@@ -992,8 +1400,48 @@ export default function App() {
     ? tasks.find((t) => t.id === activePdf.taskId)
     : undefined;
 
+  // 云端多用户模式未登录时，呈现全五端完全统一的登录/注册页面（发现新版本时同样可弹出更新提醒）
+  if (needsAuth) {
+    return (
+      <>
+        <AuthView
+          onAuthenticated={(user) => {
+            setCurrentUser(user);
+            setNeedsAuth(false);
+            setServerUrl(getApiBase());
+            setBootstrapVersion((v) => v + 1);
+            showToast(`登录成功，欢迎回来 ${user.username}！`);
+          }}
+        />
+        {updatePrompt && (
+          <UpdateModal
+            latestVersion={updatePrompt.version}
+            releaseNotes={updatePrompt.releaseNotes}
+            downloadUrl={updatePrompt.downloadUrl}
+            platformDownloads={updatePrompt.platformDownloads}
+            onClose={() => setUpdatePrompt(null)}
+          />
+        )}
+        {toastMsg && (
+          <div className="fixed bottom-5 right-5 z-50 max-w-md px-4 py-2.5 rounded-xl bg-zinc-900 text-white border border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-300 text-xs font-medium shadow-xl">
+            {toastMsg}
+          </div>
+        )}
+      </>
+    );
+  }
+
   return (
-    <div className="h-screen w-screen flex overflow-hidden app-canvas text-zinc-900 dark:text-zinc-100 transition-colors duration-200">
+    <div className="h-screen w-screen flex flex-col lg:flex-row overflow-hidden app-canvas text-zinc-900 dark:text-zinc-100 safe-top transition-colors duration-200">
+      {/* 隐藏的跨平台 PDF 文件选择器（云端模式、vivo Pad 6 Pro、iPhone 17 Pro Max 均通过此处导入上传） */}
+      <input
+        ref={pdfFileInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        onChange={handleWebPdfInputChange}
+        className="hidden"
+      />
+
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -1004,132 +1452,202 @@ export default function App() {
         onChangeTheme={handleChangeTheme}
         hasApiKey={Boolean(activeApiKey) && backendOnline}
         activeProviderName={activeProviderName}
+        serverMode={serverMode}
+        currentUser={currentUser}
+        syncing={syncingAll}
+        onSyncAll={() => refreshAllData(false)}
+        onOpenAccountPage={() => setActiveTab('account')}
+        onRequestLogout={handleRequestLogout}
         dbType={settings.dbType}
       />
 
-      {activeTab === 'workspace' && (
-        <WorkspaceView
-          activePdf={activePdf}
-          activeTask={activeTask}
-          readerMode={readerMode}
-          onChangeReaderMode={setReaderMode}
-          selectedDomain={selectedDomain}
-          onChangeDomain={setSelectedDomain}
-          glossary={glossary}
-          onUpdateTerm={handleUpdateTerm}
-          onAddTerm={handleAddTerm}
-          onImportPdf={handleImportPdf}
-          onStartTranslate={handleStartTranslate}
-          onGenerateAnalysis={handleGenerateAnalysis}
-          onExportPdf={handleExportPdf}
-          onExportMarkdown={handleExportMarkdown}
-          onResetDemo={() => setActivePdf(null)}
-          onNotify={showToast}
-        />
-      )}
+      <PullToRefresh
+        onRefresh={() => refreshAllData(false)}
+        disabled={!backendOnline || needsAuth}
+      >
+        <main className="flex-1 min-w-0 min-h-0 flex overflow-hidden">
+        {activeTab === 'workspace' && (
+          <WorkspaceView
+            activePdf={activePdf}
+            activeTask={activeTask}
+            readerMode={readerMode}
+            onChangeReaderMode={setReaderMode}
+            selectedDomain={selectedDomain}
+            onChangeDomain={setSelectedDomain}
+            glossary={glossary}
+            onUpdateTerm={handleUpdateTerm}
+            onAddTerm={handleAddTerm}
+            onImportPdf={handleImportPdf}
+            onStartTranslate={handleStartTranslate}
+            onGenerateAnalysis={handleGenerateAnalysis}
+            onExportPdf={handleExportPdf}
+            onExportMarkdown={handleExportMarkdown}
+            onResetDemo={() => setActivePdf(null)}
+            onNotify={showToast}
+          />
+        )}
 
-      {activeTab === 'library' && (
-        <LibraryView
-          tasks={tasks}
-          folders={folders}
-          autoCleanPdfCache={Boolean(settings.autoCleanPdfCache)}
-          cacheRetentionDays={settings.cacheRetentionDays ?? 30}
-          onToggleAutoCleanPdf={async (enabled) => {
-            const nextSettings = { ...settings, autoCleanPdfCache: enabled };
-            setSettings(nextSettings);
-            if (backendOnline) {
-              const saved = await api.saveSettings(nextSettings);
-              setSettings(saved);
-            }
-            showToast(
-              enabled
-                ? `已开启 PDF 译文到期自动清理（标为「永久保留」的文献除外）`
-                : '已关闭 PDF 文献自动清理：所有翻译过的文献都会永久保留'
-            );
-          }}
-          onImportPdfToFolder={handleImportPdfToFolder}
-          onOpenTask={handleOpenTask}
-          onUpdateTaskMeta={handleUpdateTaskMeta}
-          onTriggerAnalysis={(tid) => handleTriggerAnalysisById(tid, false)}
-          onDeleteTask={handleDeleteTask}
-          onCreateFolder={handleCreateFolder}
-          onUpdateFolder={handleUpdateFolder}
-          onDeleteFolder={handleDeleteFolder}
-          onNotify={showToast}
-        />
-      )}
+        {activeTab === 'library' && (
+          <LibraryView
+            tasks={tasks}
+            folders={folders}
+            isCloudMode={serverMode === 'cloud'}
+            autoCleanPdfCache={Boolean(settings.autoCleanPdfCache)}
+            cacheRetentionDays={settings.cacheRetentionDays ?? 30}
+            onToggleAutoCleanPdf={async (enabled) => {
+              const nextSettings = { ...settings, autoCleanPdfCache: enabled };
+              setSettings(nextSettings);
+              if (backendOnline) {
+                const saved = await api.saveSettings(nextSettings);
+                setSettings(saved);
+              }
+              showToast(
+                enabled
+                  ? `已开启 PDF 译文到期自动清理（标为「永久保留」的文献除外）`
+                  : '已关闭 PDF 文献自动清理：所有翻译过的文献都会永久保留'
+              );
+            }}
+            onImportPdfToFolder={handleImportPdfToFolder}
+            onOpenTask={handleOpenTask}
+            onUpdateTaskMeta={handleUpdateTaskMeta}
+            onTriggerAnalysis={(tid) => handleTriggerAnalysisById(tid, false)}
+            onDeleteTask={handleDeleteTask}
+            onCreateFolder={handleCreateFolder}
+            onUpdateFolder={handleUpdateFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onNotify={showToast}
+          />
+        )}
 
-      {activeTab === 'text_translate' && (
-        <TextTranslateView
-          selectedDomain={selectedDomain}
-          backendOnline={backendOnline}
-          hasApiKey={Boolean(activeApiKey)}
-          cacheRetentionDays={settings.cacheRetentionDays ?? 30}
-          textHistory={textHistory}
-          loadedHistoryItem={loadedTextHistoryItem}
-          onClearLoadedHistoryItem={() => setLoadedTextHistoryItem(null)}
-          onRefreshTextHistory={refreshTextHistory}
-          onOpenFullHistory={() => {
-            setTasksSubTab('text');
-            setActiveTab('tasks');
-          }}
-          onGoSettings={() => setActiveTab('settings')}
-          onNotify={showToast}
-          onCostUpdated={refreshCostSummary}
-        />
-      )}
+        {activeTab === 'text_translate' && (
+          <TextTranslateView
+            selectedDomain={selectedDomain}
+            backendOnline={backendOnline}
+            hasApiKey={Boolean(activeApiKey)}
+            cacheRetentionDays={settings.cacheRetentionDays ?? 30}
+            textHistory={textHistory}
+            loadedHistoryItem={loadedTextHistoryItem}
+            onClearLoadedHistoryItem={() => setLoadedTextHistoryItem(null)}
+            onRefreshTextHistory={refreshTextHistory}
+            onOpenFullHistory={() => {
+              setTasksSubTab('text');
+              setActiveTab('tasks');
+            }}
+            onGoSettings={() => setActiveTab('settings')}
+            onNotify={showToast}
+            onCostUpdated={refreshCostSummary}
+          />
+        )}
 
-      {activeTab === 'glossary' && (
-        <GlossaryView
-          glossary={glossary}
-          onAddTerm={handleAddTerm}
-          onDeleteTerm={handleDeleteTerm}
-          onImportGlossaryFile={handleImportGlossaryFile}
-          onNotify={showToast}
-        />
-      )}
+        {activeTab === 'glossary' && (
+          <GlossaryView
+            glossary={glossary}
+            onAddTerm={handleAddTerm}
+            onDeleteTerm={handleDeleteTerm}
+            onImportGlossaryFile={handleImportGlossaryFile}
+            onNotify={showToast}
+          />
+        )}
 
-      {activeTab === 'tasks' && (
-        <TasksView
-          tasks={tasks}
-          textHistory={textHistory}
-          activeTaskId={activePdf?.taskId}
-          initialSubTab={tasksSubTab}
-          cacheRetentionDays={settings.cacheRetentionDays ?? 30}
-          onImportPdf={handleImportPdf}
-          onOpenTask={(t) => handleOpenTask(t)}
-          onRenameTask={(tid, title) => handleUpdateTaskMeta(tid, { title })}
-          onDeleteTask={handleDeleteTask}
-          onOpenTextItem={handleOpenTextHistoryItem}
-          onRenameTextItem={handleRenameTextHistoryItem}
-          onDeleteTextItem={handleDeleteTextHistoryItem}
-          onGoCacheSettings={() => setActiveTab('settings')}
-          onNotify={showToast}
-        />
-      )}
+        {activeTab === 'tasks' && (
+          <TasksView
+            tasks={tasks}
+            textHistory={textHistory}
+            activeTaskId={activePdf?.taskId}
+            initialSubTab={tasksSubTab}
+            cacheRetentionDays={settings.cacheRetentionDays ?? 30}
+            onImportPdf={handleImportPdf}
+            onOpenTask={(t) => handleOpenTask(t)}
+            onRenameTask={(tid, title) => handleUpdateTaskMeta(tid, { title })}
+            onDeleteTask={handleDeleteTask}
+            onOpenTextItem={handleOpenTextHistoryItem}
+            onRenameTextItem={handleRenameTextHistoryItem}
+            onDeleteTextItem={handleDeleteTextHistoryItem}
+            onGoCacheSettings={() => setActiveTab('settings')}
+            onNotify={showToast}
+          />
+        )}
 
-      {activeTab === 'costs' && (
-        <CostsView
-          costSummary={costSummary}
-          deepseekBalance={deepseekBalance}
-          deepseekCurrency={deepseekCurrency}
-          tasks={tasks}
-          onRefreshBalance={handleRefreshBalance}
-          onOpenTask={handleOpenTask}
-        />
-      )}
+        {activeTab === 'costs' && (
+          <CostsView
+            costSummary={costSummary}
+            deepseekBalance={deepseekBalance}
+            deepseekCurrency={deepseekCurrency}
+            tasks={tasks}
+            onRefreshBalance={handleRefreshBalance}
+            onOpenTask={handleOpenTask}
+          />
+        )}
 
-      {activeTab === 'settings' && (
-        <SettingsView
-          settings={settings}
-          onChangeSettings={setSettings}
-          onSaveSettings={handleSaveSettings}
-          onTestDeepSeek={handleTestDeepSeek}
-          onTestMysql={handleTestMysql}
-          themeMode={themeMode}
-          onChangeTheme={handleChangeTheme}
-          cacheStats={cacheStats}
-          onCleanupCache={handleCleanupCache}
+        {activeTab === 'settings' && (
+          <SettingsView
+            settings={settings}
+            onChangeSettings={setSettings}
+            onSaveSettings={handleSaveSettings}
+            onTestDeepSeek={handleTestDeepSeek}
+            onTestMysql={handleTestMysql}
+            themeMode={themeMode}
+            onChangeTheme={handleChangeTheme}
+            cacheStats={cacheStats}
+            onCleanupCache={handleCleanupCache}
+            serverMode={serverMode}
+            currentUser={currentUser}
+            latestServerVersion={latestServerVersion}
+            checkingUpdate={checkingUpdate}
+            onCheckUpdate={handleCheckUpdate}
+            onRequestLogout={handleRequestLogout}
+            onOpenAccountPage={() => setActiveTab('account')}
+          />
+        )}
+
+        {activeTab === 'account' && currentUser && (
+          <AccountView
+            user={currentUser}
+            paperCount={tasks.length}
+            folderCount={folders.length}
+            glossaryCount={glossary.length}
+            textHistoryCount={textHistory.length}
+            syncing={syncingAll}
+            onSyncAll={() => refreshAllData(false)}
+            onRequestLogout={handleRequestLogout}
+            onRequestDeleteAccount={handleRequestDeleteAccount}
+            onNotify={showToast}
+          />
+        )}
+
+        {activeTab === 'more' && (
+          <MoreView
+            currentUser={currentUser}
+            paperCount={tasks.length}
+            taskCount={tasks.length + textHistory.length}
+            glossaryCount={glossary.length}
+            themeMode={themeMode}
+            onChangeTheme={handleChangeTheme}
+            syncing={syncingAll}
+            onSyncAll={() => refreshAllData(false)}
+            latestServerVersion={latestServerVersion}
+            checkingUpdate={checkingUpdate}
+            onCheckUpdate={handleCheckUpdate}
+            onSelectTab={setActiveTab}
+            onRequestLogout={handleRequestLogout}
+          />
+        )}
+        </main>
+      </PullToRefresh>
+
+      <MobileNav
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        libraryCount={tasks.length}
+      />
+
+      {/* 发现新版本弹窗（仅在远端版本号高于当前客户端版本时触发） */}
+      {updatePrompt && (
+        <UpdateModal
+          latestVersion={updatePrompt.version}
+          releaseNotes={updatePrompt.releaseNotes}
+          downloadUrl={updatePrompt.downloadUrl}
+          onClose={() => setUpdatePrompt(null)}
         />
       )}
 
@@ -1197,8 +1715,8 @@ export default function App() {
       )}
 
       {toastMsg && (
-        // 使用高对比度实色背景 + 边框，确保浅色（黑底白字）和深色（白底黑字）模式下都清晰锐利
-        <div className="fixed bottom-5 right-5 z-50 max-w-md px-4 py-2.5 rounded-xl bg-zinc-900 text-white border border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-300 text-xs font-medium shadow-xl">
+        // 使用高对比度实色背景 + 边框，确保浅色（黑底白字）和深色（白底黑字）模式下都清晰锐利；手机端自动避开底部导航栏
+        <div className="fixed bottom-20 lg:bottom-5 right-4 lg:right-5 z-50 max-w-[calc(100vw-2rem)] sm:max-w-md px-4 py-2.5 rounded-xl bg-zinc-900 text-white border border-zinc-700 dark:bg-zinc-100 dark:text-zinc-900 dark:border-zinc-300 text-xs font-medium shadow-xl">
           {toastMsg}
         </div>
       )}

@@ -9,17 +9,20 @@
 import React from 'react';
 import {
   BookOpen,
+  ChevronRight,
   Coins,
   FolderKanban,
   Languages,
   ListChecks,
+  LogOut,
   MessageSquareText,
   Monitor,
   Moon,
+  RefreshCw,
   Settings,
   Sun,
 } from 'lucide-react';
-import { NavTab, ThemeMode } from '../types';
+import { AuthUser, NavTab, ThemeMode } from '../types';
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -31,6 +34,12 @@ interface SidebarProps {
   onChangeTheme: (mode: ThemeMode) => void;
   hasApiKey: boolean;
   activeProviderName: string;
+  serverMode?: 'local' | 'cloud';
+  currentUser?: AuthUser | null;
+  syncing?: boolean;
+  onSyncAll?: () => void;
+  onOpenAccountPage?: () => void;
+  onRequestLogout?: () => void;
   dbType: 'sqlite' | 'mysql';
 }
 
@@ -44,6 +53,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onChangeTheme,
   hasApiKey,
   activeProviderName,
+  serverMode = 'local',
+  currentUser,
+  syncing = false,
+  onSyncAll,
+  onOpenAccountPage,
+  onRequestLogout,
   dbType,
 }) => {
   const navItems: { id: NavTab; label: string; icon: React.ReactNode; badge?: number }[] = [
@@ -78,7 +93,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   ];
 
   return (
-    <aside className="w-[220px] shrink-0 h-full flex flex-col border-r border-zinc-200/80 dark:border-zinc-800/90 app-sidebar backdrop-blur-xl select-none transition-colors duration-200">
+    <aside className="hidden lg:flex w-[220px] shrink-0 h-full flex-col border-r border-zinc-200/80 dark:border-zinc-800/90 app-sidebar backdrop-blur-xl select-none transition-colors duration-200">
       {/* Top draggable area reserving space for macOS traffic lights */}
       <div className="app-drag h-12 shrink-0" />
 
@@ -133,8 +148,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
         })}
       </nav>
 
-      {/* Bottom Theme Switcher & Engine Status */}
+      {/* Bottom Account Card, Theme Switcher & Engine Status */}
       <div className="p-3 space-y-2.5">
+        {/* 云端已登录账号信息卡片（点击进入独立「个人账号与安全」页面，右侧退出按钮带二次确认） */}
+        {serverMode === 'cloud' && currentUser && (
+          <div
+            className={`app-no-drag p-2.5 rounded-xl border shadow-sm flex items-center gap-2 transition-colors ${
+              activeTab === 'account'
+                ? 'bg-blue-500/15 border-blue-500/40'
+                : 'bg-white/90 dark:bg-zinc-800/80 border-zinc-200/80 dark:border-zinc-700/80'
+            }`}
+          >
+            <button
+              onClick={onOpenAccountPage}
+              title="进入个人账号与安全页面（修改密码、换号、注销）"
+              className="flex items-center gap-2 min-w-0 flex-1 text-left group"
+            >
+              <div className="w-8 h-8 rounded-lg bg-blue-600 text-white text-xs font-bold flex items-center justify-center shrink-0 shadow-sm">
+                {(currentUser.username || 'U').slice(0, 1).toUpperCase()}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate group-hover:text-blue-600 dark:group-hover:text-blue-400">
+                  {currentUser.username}
+                </div>
+                <div className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                  {currentUser.email || '进入账号管理'}
+                </div>
+              </div>
+              <ChevronRight className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            </button>
+            {onRequestLogout && (
+              <button
+                onClick={onRequestLogout}
+                title="更换 / 退出当前账号（需二次确认）"
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-red-500 hover:bg-red-500/10 transition-colors shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Light / Dark / System Segmented Switcher */}
         <div className="flex items-center justify-between p-1 rounded-lg bg-zinc-200/70 dark:bg-zinc-800/90 border border-zinc-200/80 dark:border-zinc-700/60">
           {themeOptions.map((opt) => {
@@ -156,21 +210,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
           })}
         </div>
 
-        {/* Status Card */}
+        {/* Status Card + 1-click Cloud Sync Button */}
         <div className="p-3 rounded-xl bg-white/80 dark:bg-zinc-800/70 border border-zinc-200/80 dark:border-zinc-700/70 shadow-sm space-y-1">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                hasApiKey ? 'bg-emerald-500' : 'bg-amber-400'
-              }`}
-            />
-            <span className="truncate">
-              {activeProviderName} · {hasApiKey ? 'Ready' : '待配置'}
-            </span>
+          <div className="flex items-center justify-between gap-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  hasApiKey ? 'bg-emerald-500' : 'bg-amber-400'
+                }`}
+              />
+              <span className="truncate">
+                {activeProviderName} · {hasApiKey ? 'Ready' : '待配置'}
+              </span>
+            </div>
+            {onSyncAll && (
+              <button
+                disabled={syncing}
+                onClick={onSyncAll}
+                title="立即同步全部云端最新数据（文献、词库、历史与设置）"
+                className="app-no-drag p-1 rounded-md text-zinc-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-blue-500/10 disabled:opacity-50 transition-colors shrink-0"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin text-blue-500' : ''}`} />
+              </button>
+            )}
           </div>
           <div className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-between">
-            <span>PDFMathTranslate</span>
-            <span className="font-mono uppercase">{dbType}</span>
+            <span className="truncate">
+              {serverMode === 'cloud' && currentUser
+                ? `云同步 · @${currentUser.username}`
+                : '本机模式'}
+            </span>
+            <span className="font-mono uppercase shrink-0">{dbType}</span>
           </div>
         </div>
       </div>

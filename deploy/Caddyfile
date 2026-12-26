@@ -1,0 +1,24 @@
+# deploy/Caddyfile — 自动 HTTPS + SSE 流式无缓冲透传 + Gzip/Zstd 带宽压缩
+{$APP_DOMAIN} {
+	encode zstd gzip
+
+	# 放宽上传体大小至 30MB（后端同时做精准 25MB + PDF 魔数校验）
+	request_body {
+		max_size 30MB
+	}
+
+	# 后端 API 反向代理（flush_interval -1 保证「文本快译」SSE 逐字流式零缓冲推送）
+	handle /api/* {
+		reverse_proxy backend:8765 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# 前端静态资源与单页应用路由回退（供浏览器 / PWA 直接访问）
+	handle {
+		root * /srv/web
+		try_files {path} /index.html
+		file_server
+	}
+}
