@@ -18,6 +18,8 @@ declare global {
   interface Window {
     AndroidUpdater?: {
       downloadAndInstall: (apkUrl: string) => void;
+      applyHotUpdate?: (bundleUrl: string, targetVersion: string) => void;
+      getShellVersion?: () => string;
     };
     __onNativeUpdateProgress?: (pct: number, state: string, msg: string) => void;
   }
@@ -65,8 +67,14 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         .getShellVersion()
         .then((v) => setShellVersion(v || ''))
         .catch(() => {});
+    } else if (nativePlat === 'android' && window.AndroidUpdater?.getShellVersion) {
+      try {
+        setShellVersion(window.AndroidUpdater.getShellVersion() || '');
+      } catch {
+        // ignore
+      }
     }
-  }, [isDesktop]);
+  }, [isDesktop, nativePlat]);
 
   useEffect(() => {
     window.__onNativeUpdateProgress = (pct, state, msg) => {
@@ -96,6 +104,13 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       hotBundleUrl &&
       (!minShellVersion || !shellVersion || compareVersions(shellVersion, minShellVersion) >= 0)
   );
+  const canAndroidHotUpdate = Boolean(
+    nativePlat === 'android' &&
+      window.AndroidUpdater?.applyHotUpdate &&
+      hotBundleUrl &&
+      (!minShellVersion || !shellVersion || compareVersions(shellVersion, minShellVersion) >= 0)
+  );
+  const canInstantHotUpdate = canDesktopHotUpdate || canAndroidHotUpdate;
 
   // 按当前终端自动匹配最精准的阿里云高速直链安装包
   const resolveTargetUrl = (): string => {
@@ -123,16 +138,25 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       return;
     }
 
-    // 2. Mac / Windows 桌面端（v0.23+）：优先执行 ~160KB 一秒极速热更新！
+    // 2. Mac / Windows 桌面端（v0.23+）：执行 ~210KB 一秒极速热更新！
     if (canDesktopHotUpdate && window.scholarflow?.applyHotUpdate) {
       setDownloading(true);
       setProgressPct(5);
-      setStatusMsg('正在拉取轻量前端更新包（约 160 KB）...');
+      setStatusMsg('正在拉取轻量前端更新包（约 210 KB）...');
       const res = await window.scholarflow.applyHotUpdate(hotBundleUrl, latestVersion);
       if (!res.ok) {
         setDownloading(false);
         setErrorMsg(res.error || '极速热更新失败，请尝试下方完整安装包下载');
       }
+      return;
+    }
+
+    // 2.5 Android 平板/手机（v0.24+）：应用内免安装热更新（约 210 KB，不唤起系统安装器、不弹未备案密码！）
+    if (canAndroidHotUpdate && window.AndroidUpdater?.applyHotUpdate) {
+      setDownloading(true);
+      setProgressPct(5);
+      setStatusMsg('正在拉取轻量免安装更新包（约 210 KB）...');
+      window.AndroidUpdater.applyHotUpdate(hotBundleUrl, latestVersion);
       return;
     }
 
@@ -179,9 +203,9 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white font-semibold">
                   v{latestVersion}
                 </span>
-                {canDesktopHotUpdate && (
+                {canInstantHotUpdate && (
                   <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-sans font-medium">
-                    ⚡ 极速热更
+                    ⚡ 极速免安装热更
                   </span>
                 )}
               </div>
@@ -244,10 +268,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   <span>更新中 {progressPct}%</span>
                 </>
-              ) : canDesktopHotUpdate ? (
+              ) : canInstantHotUpdate ? (
                 <>
                   <Zap className="w-3.5 h-3.5" />
-                  <span>极速热更新（约 160 KB）</span>
+                  <span>极速热更新（约 210 KB）</span>
                 </>
               ) : isInstalledApp ? (
                 <>
@@ -265,13 +289,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
             </button>
           </div>
 
-          {canDesktopHotUpdate && !downloading && (
+          {canInstantHotUpdate && !downloading && (
             <button
               type="button"
               onClick={handleFullDownload}
               className="w-full text-center text-[11px] text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors py-0.5"
             >
-              或下载完整离线安装包（~100 MB）
+              {nativePlat === 'android'
+                ? '或下载完整 APK 安装包（5.4 MB）'
+                : '或下载完整离线安装包（~100 MB）'}
             </button>
           )}
         </div>
