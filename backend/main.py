@@ -511,31 +511,40 @@ def list_my_sessions(
         .order_by(UserSessionModel.last_active_ts.desc())
         .all()
     )
-    devices: List[Dict[str, Any]] = []
+    devices_by_did: Dict[str, Dict[str, Any]] = {}
     for s in rows:
         live_ts = get_session_live_ts(s.id, float(s.last_active_ts or 0.0))
         live_online = (now_ts - live_ts) <= ONLINE_WINDOW_SECONDS
+        # 过滤掉已离线的老版本 auto-* 幽灵设备行，保持设备列表干净准确
+        if (s.device_id or "").startswith("auto-") and not live_online:
+            continue
         last_str = (
             datetime.fromtimestamp(live_ts).strftime("%Y-%m-%d %H:%M:%S")
             if live_ts > 0
             else (s.last_active_at or "")
         )
-        devices.append(
-            {
-                "id": s.id,
-                "deviceId": s.device_id,
-                "deviceName": s.device_name or "未知设备",
-                "platform": s.platform or "web",
-                "appVersion": s.app_version or "",
-                "ipAddress": s.ip_address or "",
-                "isOnline": live_online,
-                "isCurrent": bool(current_sid and s.id == current_sid),
-                "lastActiveAt": last_str,
-                "createdAt": s.created_at or "",
-            }
-        )
-    # 当前设备排最前，其次在线设备
-    devices.sort(key=lambda d: (0 if d["isCurrent"] else 1, 0 if d["isOnline"] else 1))
+        is_cur = bool(current_sid and s.id == current_sid)
+        item = {
+            "id": s.id,
+            "deviceId": s.device_id,
+            "deviceName": "Android 平板客户端" if s.device_name == "K (Android)" else (s.device_name or "未知设备"),
+            "platform": s.platform or "web",
+            "appVersion": s.app_version or "",
+            "ipAddress": s.ip_address or "",
+            "isOnline": live_online,
+            "isCurrent": is_cur,
+            "lastActiveAt": last_str,
+            "lastActiveTs": live_ts,
+            "createdAt": s.created_at or "",
+        }
+        prev = devices_by_did.get(s.device_id)
+        if prev is None or is_cur or live_ts > prev["lastActiveTs"]:
+            devices_by_did[s.device_id] = item
+    devices = list(devices_by_did.values())
+    # 当前设备排最前，其次在线设备，再按最近活跃倒序
+    devices.sort(key=lambda d: (0 if d["isCurrent"] else 1, 0 if d["isOnline"] else 1, -d["lastActiveTs"]))
+    for d in devices:
+        d.pop("lastActiveTs", None)
     return {"sessions": devices, "currentSessionId": current_sid}
 
 

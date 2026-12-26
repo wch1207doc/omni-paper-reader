@@ -195,8 +195,9 @@ def check_rate_limit(bucket_key: str, max_calls: int, window_seconds: int) -> No
 
 # ==================== 多端设备会话追踪与精准在线状态 ====================
 
-# 会话最近写库时间节流表：避免高频轮询接口把 SQLite 写锁打满（在线判断同时参考内存最新活跃时间）
+# 会话最近写库时间节流表 + 创建去重锁：防止并发 Promise.all 重复插入同一 device_id
 _session_mem_lock = threading.Lock()
+_session_create_lock = threading.Lock()
 _session_last_mem_ts: Dict[str, float] = {}
 _session_last_db_write: Dict[str, float] = {}
 _SESSION_DB_WRITE_INTERVAL = 15.0  # 每 15 秒刷一次 SQLite 活跃时间
@@ -305,34 +306,39 @@ def create_or_reuse_session(
     now_ts = time.time()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 同一用户在同台设备上重新登录时，直接更新该设备会话（并签发新会话 ID，防止旧令牌复用）
-    existing = (
-        db.query(UserSessionModel)
-        .filter(UserSessionModel.user_id == user.id, UserSessionModel.device_id == did)
-        .all()
-    )
-    for old in existing:
-        clear_session_mem(old.id)
-        db.delete(old)
+    with _session_create_lock:
+        # 同一用户在同台设备上重新登录时，直接清理旧会话并写入唯一最新会话；同时清理同平台遗留的 auto-* 幽灵会话
+        existing = (
+            db.query(UserSessionModel)
+            .filter(
+                UserSessionModel.user_id == user.id,
+                (UserSessionModel.device_id == did)
+                | (UserSessionModel.device_id.like(f"auto-{plat}-%")),
+            )
+            .all()
+        )
+        for old in existing:
+            clear_session_mem(old.id)
+            db.delete(old)
 
-    sess = UserSessionModel(
-        id=f"ses-{uuid.uuid4().hex[:14]}",
-        user_id=user.id,
-        username=user.username,
-        device_id=did,
-        device_name=dname,
-        platform=plat,
-        app_version=ver,
-        ip_address=ip,
-        user_agent=ua,
-        is_online=1,
-        last_active_ts=now_ts,
-        last_active_at=now_str,
-        created_at=now_str,
-    )
-    db.add(sess)
-    db.commit()
-    db.refresh(sess)
+        sess = UserSessionModel(
+            id=f"ses-{uuid.uuid4().hex[:14]}",
+            user_id=user.id,
+            username=user.username,
+            device_id=did,
+            device_name=dname,
+            platform=plat,
+            app_version=ver,
+            ip_address=ip,
+            user_agent=ua,
+            is_online=1,
+            last_active_ts=now_ts,
+            last_active_at=now_str,
+            created_at=now_str,
+        )
+        db.add(sess)
+        db.commit()
+        db.refresh(sess)
 
     with _session_mem_lock:
         _session_last_mem_ts[sess.id] = now_ts
@@ -367,6 +373,16 @@ def _touch_session_activity(db: Session, sess: UserSessionModel, request: Reques
     if need_db_write:
         ip = get_client_ip(request)
         ver = (request.headers.get("x-app-version") or "").strip()[:32]
+        raw_dname = (request.headers.get("x-device-name") or "").strip()
+        if raw_dname:
+            try:
+                from urllib.parse import unquote
+
+                decoded = unquote(raw_dname).strip()[:120]
+                if decoded and decoded != "K (Android)":
+                    sess.device_name = decoded
+            except Exception:
+                pass
         sess.last_active_ts = now_ts
         sess.last_active_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if ip:
@@ -415,37 +431,62 @@ def get_current_user(
             _touch_session_activity(db, sess, request)
             request.state.session_id = sid
         else:
-            # 向下兼容早期未携带 sid 的旧版 Token：按设备指纹补建会话记录，避免老客户端被误踢
-            did, dname, plat, ver = parse_device_info(request)
-            legacy_sess = (
-                db.query(UserSessionModel)
-                .filter(UserSessionModel.user_id == user.id, UserSessionModel.device_id == did)
-                .first()
-            )
-            if legacy_sess is None:
-                now_ts = time.time()
-                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                legacy_sess = UserSessionModel(
-                    id=f"ses-{uuid.uuid4().hex[:14]}",
-                    user_id=user.id,
-                    username=user.username,
-                    device_id=did,
-                    device_name=dname,
-                    platform=plat,
-                    app_version=ver,
-                    ip_address=get_client_ip(request),
-                    user_agent=(request.headers.get("user-agent") or "")[:290],
-                    is_online=1,
-                    last_active_ts=now_ts,
-                    last_active_at=now_str,
-                    created_at=now_str,
-                )
-                db.add(legacy_sess)
-                db.commit()
-                db.refresh(legacy_sess)
-            elif legacy_sess.is_online:
-                _touch_session_activity(db, legacy_sess, request)
-            request.state.session_id = legacy_sess.id
+            # 向下兼容早期未携带 sid 的旧版 Token：
+            # 1) 对于 ?token= 发起的 PDF/下载资源请求，不创建新的 auto-* 幽灵设备记录；
+            # 2) 加全局创建锁严格按 (user_id, device_id) 去重，防止并发 Promise.all 瞬间插出多条重复设备。
+            explicit_did = (request.headers.get("x-device-id") or "").strip()
+            if token_query and not explicit_did:
+                request.state.session_id = ""
+            else:
+                did, dname, plat, ver = parse_device_info(request)
+                with _session_create_lock:
+                    legacy_rows = (
+                        db.query(UserSessionModel)
+                        .filter(
+                            UserSessionModel.user_id == user.id,
+                            UserSessionModel.device_id == did,
+                        )
+                        .order_by(UserSessionModel.last_active_ts.desc())
+                        .all()
+                    )
+                    if not legacy_rows:
+                        now_ts = time.time()
+                        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        legacy_sess = UserSessionModel(
+                            id=f"ses-{uuid.uuid4().hex[:14]}",
+                            user_id=user.id,
+                            username=user.username,
+                            device_id=did,
+                            device_name=dname,
+                            platform=plat,
+                            app_version=ver,
+                            ip_address=get_client_ip(request),
+                            user_agent=(request.headers.get("user-agent") or "")[:290],
+                            is_online=1,
+                            last_active_ts=now_ts,
+                            last_active_at=now_str,
+                            created_at=now_str,
+                        )
+                        db.add(legacy_sess)
+                        # 如果该设备带了真实 dev-* ID，顺带清理同平台旧的 auto-* 幽灵行
+                        if explicit_did:
+                            db.query(UserSessionModel).filter(
+                                UserSessionModel.user_id == user.id,
+                                UserSessionModel.device_id.like(f"auto-{plat}-%"),
+                            ).delete(synchronize_session=False)
+                        db.commit()
+                        db.refresh(legacy_sess)
+                    else:
+                        legacy_sess = legacy_rows[0]
+                        # 若历史因并发产生重复 device_id 行，自动合并清理多余副本
+                        if len(legacy_rows) > 1:
+                            for dup in legacy_rows[1:]:
+                                clear_session_mem(dup.id)
+                                db.delete(dup)
+                            db.commit()
+                        if legacy_sess.is_online:
+                            _touch_session_activity(db, legacy_sess, request)
+                request.state.session_id = legacy_sess.id
 
         return user
 

@@ -102,16 +102,29 @@ def get_online_sessions_by_user(db: Session) -> Dict[str, List[Dict[str, Any]]]:
 
 
 def get_all_sessions_by_user(db: Session) -> Dict[str, List[Dict[str, Any]]]:
-    """返回所有用户的全部已登录/历史设备会话，在线设备排在最前面。"""
+    """返回所有用户的全部去重设备会话（按 device_id 去重并过滤离线的 auto-* 幽灵记录），在线设备排在最前面。"""
     now_ts = time.time()
     rows = (
         db.query(UserSessionModel)
         .order_by(UserSessionModel.is_online.desc(), UserSessionModel.last_active_ts.desc())
         .all()
     )
-    by_user: Dict[str, List[Dict[str, Any]]] = {}
+    by_user_did: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for s in rows:
-        by_user.setdefault(s.user_id, []).append(_serialize_session(s, now_ts))
+        item = _serialize_session(s, now_ts)
+        if item["deviceName"] == "K (Android)":
+            item["deviceName"] = "Android 平板客户端"
+        if (s.device_id or "").startswith("auto-") and not item["isOnline"]:
+            continue
+        user_bucket = by_user_did.setdefault(s.user_id, {})
+        prev = user_bucket.get(s.device_id)
+        if prev is None or item["lastActiveTs"] > prev["lastActiveTs"]:
+            user_bucket[s.device_id] = item
+    by_user: Dict[str, List[Dict[str, Any]]] = {}
+    for uid, dmap in by_user_did.items():
+        lst = list(dmap.values())
+        lst.sort(key=lambda d: (0 if d["isOnline"] else 1, -d["lastActiveTs"]))
+        by_user[uid] = lst
     return by_user
 
 

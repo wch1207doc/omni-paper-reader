@@ -149,10 +149,16 @@ export function getClientDeviceMeta(): {
     }
   } else if (capPlat === 'android') {
     platform = 'android';
-    const isTablet = Math.max(window.screen?.width || 0, window.screen?.height || 0) >= 900;
+    const isTablet = Math.max(window.screen?.width || 0, window.screen?.height || 0) >= 800;
     const modelMatch = ua.match(/Android [^;)]+;\s*([^;)]+?)(?:\s+Build\/|[;)])/i);
-    const model = modelMatch?.[1]?.trim();
-    deviceName = model ? `${model} (Android)` : isTablet ? 'Android 平板客户端' : 'Android 客户端';
+    const rawModel = modelMatch?.[1]?.trim() || '';
+    // Android 14+ Chromium UA 缩减会把型号统一替换成单字母 "K"，忽略该占位符
+    const validModel = rawModel && rawModel.length > 2 && rawModel.toUpperCase() !== 'K' ? rawModel : '';
+    deviceName = validModel
+      ? `${validModel} (Android)`
+      : isTablet
+        ? 'Android 平板客户端'
+        : 'Android 手机客户端';
   } else if (capPlat === 'ios') {
     platform = 'ios';
     deviceName = /ipad/i.test(ua) ? 'iPad 客户端' : 'iPhone 客户端';
