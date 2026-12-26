@@ -43,12 +43,15 @@ export interface AuthUser {
 export interface SystemInfo {
   mode: 'local' | 'cloud';
   appVersion?: string;
+  minShellVersion?: string;
   releaseNotes?: string;
   downloadUrl?: string;
+  webBundleUrl?: string;
   platformDownloads?: {
     android?: string;
     mac?: string;
     win?: string;
+    web_bundle?: string;
   };
   requireAuth: boolean;
   registrationEnabled: boolean;
@@ -327,6 +330,14 @@ declare global {
       readPdfByPath: (filePath: string) => Promise<OpenedPdfFile | null>;
       onPdfDroppedPath: (callback: (filePath: string) => void) => () => void;
       onRequestRefresh?: (callback: () => void) => () => void;
+      getShellVersion?: () => Promise<string>;
+      applyHotUpdate?: (
+        bundleUrl: string,
+        targetVersion: string
+      ) => Promise<{ ok: boolean; version?: string; sizeKb?: number; error?: string }>;
+      onHotUpdateProgress?: (
+        callback: (payload: { pct: number; status: string }) => void
+      ) => () => void;
       exportPdfDialog: (sourcePath: string, defaultFileName: string) => Promise<ExportPdfResult>;
       exportMarkdownDialog: (content: string, defaultFileName: string) => Promise<ExportPdfResult>;
       revealPath: (targetPath: string) => Promise<boolean>;

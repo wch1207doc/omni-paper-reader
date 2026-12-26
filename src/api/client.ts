@@ -360,9 +360,11 @@ export const api = {
   fetchAppVersion: () =>
     request<{
       version: string;
+      minShellVersion?: string;
       releaseNotes?: string;
       downloadUrl?: string;
-      platformDownloads?: { android?: string; mac?: string; win?: string };
+      webBundleUrl?: string;
+      platformDownloads?: { android?: string; mac?: string; win?: string; web_bundle?: string };
     }>('/api/app/version'),
 
   // -------- 多用户认证与多设备在线会话 --------

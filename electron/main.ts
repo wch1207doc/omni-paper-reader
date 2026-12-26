@@ -13,6 +13,7 @@ import * as fs from 'fs';
 import * as http from 'http';
 import * as https from 'https';
 import * as path from 'path';
+import * as zlib from 'zlib';
 import { fileURLToPath } from 'url';
 
 let mainWindow: BrowserWindow | null = null;
@@ -161,12 +162,25 @@ function createWindow() {
     menu.popup({ window: mainWindow || undefined });
   });
 
-  // 开发模式加载 Vite 热更新服务；打包后的生产模式加载本地 dist/index.html
+  // 开发模式加载 Vite 热更新服务；打包后的生产模式优先加载已验证的新版热更新包，失败自动回滚到内置 dist/index.html
   const devUrl = process.env.ELECTRON_DEV_URL;
+  const builtinIndex = path.join(__dirname, '../dist/index.html');
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    const initialHtml = resolveInitialIndexHtml(builtinIndex);
+    mainWindow.loadFile(initialHtml);
+    mainWindow.webContents.on('did-fail-load', (_ev, _code, _desc, validatedURL) => {
+      // 如果热更新包加载异常，自动清理并无缝回滚到内置 dist/index.html，绝不白屏
+      if (validatedURL && validatedURL.includes('hot-dist') && mainWindow && !mainWindow.isDestroyed()) {
+        try {
+          fs.rmSync(getHotUpdateDir(), { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+        mainWindow.loadFile(builtinIndex);
+      }
+    });
   }
 
   // 防止把 PDF 拖到内嵌 <iframe> 上时 Electron 直接跳转页面覆盖掉 React 界面：
@@ -492,6 +506,234 @@ ipcMain.handle('shell:clearLocalPaperCache', async () => {
     // ignore
   }
   return { ok: true, deletedCount, freedBytes, dirPath };
+});
+
+/** 语义化点分版本比较（如 "0.24" vs "0.23.0"）：a > b 返回 1，相等返回 0，a < b 返回 -1 */
+function compareSemver(a: string, b: string): number {
+  const pa = (a || '0')
+    .replace(/^v/i, '')
+    .split('.')
+    .map((s) => parseInt(s, 10) || 0);
+  const pb = (b || '0')
+    .replace(/^v/i, '')
+    .split('.')
+    .map((s) => parseInt(s, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+
+/** 获取桌面端轻量前端热更新目录（userData/hot-dist） */
+function getHotUpdateDir(): string {
+  return path.join(app.getPath('userData'), 'hot-dist');
+}
+
+/** 决定启动时加载热更新前端还是内置前端：仅当热更新版本号严格高于内置安装包版本时才启用 */
+function resolveInitialIndexHtml(builtinIndex: string): string {
+  try {
+    const hotDir = getHotUpdateDir();
+    const metaPath = path.join(hotDir, 'meta.json');
+    const hotIndex = path.join(hotDir, 'index.html');
+    if (fs.existsSync(metaPath) && fs.existsSync(hotIndex)) {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+      const hotVer = String(meta?.version || '').trim();
+      const shellVer = app.getVersion();
+      if (hotVer && compareSemver(hotVer, shellVer) > 0) {
+        return hotIndex;
+      }
+    }
+  } catch {
+    // 任意解析失败均安全回退内置前端
+  }
+  return builtinIndex;
+}
+
+/**
+ * 纯 Node.js 标准 ZIP 解压器（基于内置 zlib.inflateRawSync，零外部命令依赖，Mac 与 Windows 100% 通用）：
+ * 解析 End of Central Directory + Central Directory，支持 STORE(0) 与 DEFLATE(8)，带路径穿越安全防护。
+ */
+function extractZipBuffer(zipBuf: Buffer, targetDir: string): number {
+  const minEocd = 22;
+  const maxComment = Math.min(zipBuf.length - minEocd, 65535);
+  let eocdOffset = -1;
+  for (let i = zipBuf.length - minEocd; i >= zipBuf.length - minEocd - maxComment; i--) {
+    if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error('热更新包格式无效（未找到 ZIP 目录尾）');
+  }
+
+  const totalEntries = zipBuf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+  const resolvedRoot = path.resolve(targetDir);
+  fs.mkdirSync(resolvedRoot, { recursive: true });
+
+  let pos = cdOffset;
+  let extracted = 0;
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (pos + 46 > zipBuf.length || zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error('热更新包结构损坏');
+    }
+    const method = zipBuf.readUInt16LE(pos + 10);
+    const compressedSize = zipBuf.readUInt32LE(pos + 20);
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const localHeaderOffset = zipBuf.readUInt32LE(pos + 42);
+    const entryName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf-8');
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    const cleanRel = entryName.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!cleanRel || cleanRel.endsWith('/')) continue;
+
+    const destPath = path.resolve(resolvedRoot, cleanRel);
+    if (!destPath.startsWith(resolvedRoot + path.sep)) {
+      throw new Error(`非法热更新路径：${cleanRel}`);
+    }
+
+    if (zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error('ZIP 本地文件头校验失败');
+    }
+    const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+    const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+    const rawData = zipBuf.subarray(dataStart, dataStart + compressedSize);
+
+    let outBuf: Buffer;
+    if (method === 0) {
+      outBuf = rawData;
+    } else if (method === 8) {
+      outBuf = zlib.inflateRawSync(rawData);
+    } else {
+      throw new Error(`不支持的 ZIP 压缩方式: ${method}`);
+    }
+
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    fs.writeFileSync(destPath, outBuf);
+    extracted += 1;
+  }
+
+  return extracted;
+}
+
+/** 带实时进度回调的远程文件下载器（供桌面端 160KB 极速热更新使用） */
+function downloadBufferWithProgress(
+  urlStr: string,
+  onProgress: (pct: number) => void,
+  redirectsLeft = 5
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const mod = urlStr.startsWith('https:') ? https : http;
+    const req = mod.get(urlStr, { timeout: 60000 }, (res) => {
+      const code = res.statusCode || 0;
+      if ([301, 302, 303, 307, 308].includes(code) && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, urlStr).toString();
+        downloadBufferWithProgress(nextUrl, onProgress, redirectsLeft - 1).then(resolve, reject);
+        return;
+      }
+      if (code < 200 || code >= 300) {
+        res.resume();
+        reject(new Error(`服务器返回 HTTP ${code}`));
+        return;
+      }
+
+      const total = Number(res.headers['content-length'] || 0);
+      const chunks: Buffer[] = [];
+      let downloaded = 0;
+
+      res.on('data', (chunk: Buffer) => {
+        chunks.push(chunk);
+        downloaded += chunk.length;
+        if (total > 0) {
+          onProgress(Math.min(85, Math.max(5, Math.round((downloaded / total) * 85))));
+        }
+      });
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('下载热更新包超时')));
+    req.on('error', reject);
+  });
+}
+
+// IPC 接口 4.59：查询当前桌面端 Electron 外壳版本号（用于判断能否走 160KB 极速热更新）
+ipcMain.handle('app:getShellVersion', () => {
+  return app.getVersion();
+});
+
+// IPC 接口 4.60：执行桌面端轻量前端热更新（仅下载 ~160KB dist 压缩包，1 秒内原地无感升级！）
+ipcMain.handle('app:applyHotUpdate', async (_event, bundleUrl: string, targetVersion: string) => {
+  const sendProgress = (pct: number, status: string) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('app:hotUpdateProgress', { pct, status });
+    }
+  };
+
+  try {
+    sendProgress(5, '正在连接云端拉取轻量更新包...');
+    const zipBuf = await downloadBufferWithProgress(bundleUrl, (pct) => {
+      sendProgress(pct, `正在下载轻量前端更新包 (${pct}%)...`);
+    });
+
+    sendProgress(88, `下载完成（${(zipBuf.length / 1024).toFixed(0)} KB），正在校验解压...`);
+    const hotDir = getHotUpdateDir();
+    const stagingDir = path.join(app.getPath('userData'), `hot-dist-staging-${Date.now()}`);
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+
+    const count = extractZipBuffer(zipBuf, stagingDir);
+    const stagedIndex = path.join(stagingDir, 'index.html');
+    if (count === 0 || !fs.existsSync(stagedIndex)) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+      throw new Error('热更新包缺少核心入口文件 index.html');
+    }
+
+    fs.writeFileSync(
+      path.join(stagingDir, 'meta.json'),
+      JSON.stringify(
+        {
+          version: targetVersion,
+          shellVersion: app.getVersion(),
+          updatedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      'utf-8'
+    );
+
+    sendProgress(96, '正在原子切换至新版本...');
+    const backupDir = path.join(app.getPath('userData'), `hot-dist-bak-${Date.now()}`);
+    if (fs.existsSync(hotDir)) {
+      fs.renameSync(hotDir, backupDir);
+    }
+    fs.renameSync(stagingDir, hotDir);
+    try {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup
+    }
+
+    sendProgress(100, `v${targetVersion} 更新完成，正在重新载入界面...`);
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.loadFile(path.join(hotDir, 'index.html'));
+      }
+    }, 350);
+
+    return { ok: true, version: targetVersion, sizeKb: Math.round(zipBuf.length / 1024) };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message || '热更新失败' };
+  }
 });
 
 // IPC 接口 4.6：自动扫描本机已安装的常见 PDF 阅读器（同时兼容 macOS 与 Windows）

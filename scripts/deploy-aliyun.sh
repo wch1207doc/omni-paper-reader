@@ -34,6 +34,24 @@ rsync -avz --delete \
 rsync -avz --delete "$ROOT_DIR/dist/" "$SERVER:$REMOTE_DIR/dist/"
 rsync -avz "$ROOT_DIR/glossaries/" "$SERVER:$REMOTE_DIR/glossaries/" 2>/dev/null || true
 
+echo "2.5/4 生成并上传约 160KB 桌面端极速热更新前端包 (omni-paper-web-bundle.zip)..."
+python3 - "$ROOT_DIR/dist" "/tmp/omni-paper-web-bundle.zip" <<'PY'
+import os, sys, zipfile
+dist_dir, out_zip = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for root, _, files in os.walk(dist_dir):
+        for name in files:
+            if name == '.DS_Store':
+                continue
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, dist_dir).replace(os.sep, '/')
+            zf.write(full, arcname=rel)
+print(f"Web hot-update bundle size: {os.path.getsize(out_zip) / 1024:.1f} KB")
+PY
+ssh "$SERVER" "mkdir -p $REMOTE_DIR/backend/data/releases"
+scp "/tmp/omni-paper-web-bundle.zip" "$SERVER:$REMOTE_DIR/backend/data/releases/omni-paper-web-bundle.zip"
+rm -f "/tmp/omni-paper-web-bundle.zip"
+
 echo "3/4 检查依赖并平滑重启云端服务..."
 ssh "$SERVER" "
 set -e

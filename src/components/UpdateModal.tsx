@@ -1,17 +1,18 @@
 /**
- * UpdateModal.tsx — 全端应用内更新弹窗（支持安卓平板/手机应用内带进度条下载并自动拉起安装）
+ * UpdateModal.tsx — 全端应用内极速更新弹窗
  *
  * 教学说明：
- * 1. 安卓客户端（vivo Pad 6 Pro）：调用原生 `window.AndroidUpdater.downloadAndInstall(url)`，
- *    直接从你的阿里云服务器高速下载 `.apk`、实时展示进度条并在下完后自动弹出系统安装器；
- * 2. Mac / Windows 客户端：点击「立即下载新版」直接从阿里云服务器高速下载对应平台安装包，不跳 GitHub；
+ * 1. Mac / Windows 桌面端（v0.23+）：优先走「⚡ 极速热更新（约 160 KB · 1 秒完成）」！
+ *    仅在 Electron 底层外壳需要升级（shellVersion < minShellVersion）时才引导下载完整安装包；
+ * 2. 安卓客户端（vivo Pad 6 Pro）：调用原生 `window.AndroidUpdater.downloadAndInstall(url)`，
+ *    应用内实时展示进度条并在下完后自动拉起系统安装器；
  * 3. Web / PWA 浏览器端：点击「立即刷新升级」直接强刷生效。
  */
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Download, Loader2, RefreshCw, Sparkles, X } from 'lucide-react';
+import { ArrowRight, Download, Loader2, RefreshCw, Sparkles, X, Zap } from 'lucide-react';
 import { DEFAULT_CLOUD_API_BASE, isElectronEnv, isNativeMobileEnv } from '../api/client';
 import { getNativePlatform } from '../utils/nativeBridge';
-import { APP_VERSION } from '../version';
+import { APP_VERSION, compareVersions } from '../version';
 
 declare global {
   interface Window {
@@ -24,32 +25,48 @@ declare global {
 
 interface UpdateModalProps {
   latestVersion: string;
+  minShellVersion?: string;
   releaseNotes?: string;
   downloadUrl?: string;
+  webBundleUrl?: string;
   platformDownloads?: {
     android?: string;
     mac?: string;
     win?: string;
+    web_bundle?: string;
   };
   onClose: () => void;
 }
 
 export const UpdateModal: React.FC<UpdateModalProps> = ({
   latestVersion,
+  minShellVersion,
   releaseNotes,
   downloadUrl,
+  webBundleUrl,
   platformDownloads,
   onClose,
 }) => {
-  const isInstalledApp = isElectronEnv() || isNativeMobileEnv();
+  const isDesktop = isElectronEnv();
+  const isInstalledApp = isDesktop || isNativeMobileEnv();
   const nativePlat = getNativePlatform();
   const isWin = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
   const isMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
 
+  const [shellVersion, setShellVersion] = useState<string>('');
   const [downloading, setDownloading] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isDesktop && window.scholarflow?.getShellVersion) {
+      window.scholarflow
+        .getShellVersion()
+        .then((v) => setShellVersion(v || ''))
+        .catch(() => {});
+    }
+  }, [isDesktop]);
 
   useEffect(() => {
     window.__onNativeUpdateProgress = (pct, state, msg) => {
@@ -62,24 +79,42 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
         setDownloading(false);
       }
     };
+    const offHot = window.scholarflow?.onHotUpdateProgress?.(({ pct, status }) => {
+      setProgressPct(pct);
+      setStatusMsg(status || '');
+    });
     return () => {
       delete window.__onNativeUpdateProgress;
+      offHot?.();
     };
   }, []);
+
+  const hotBundleUrl = webBundleUrl || platformDownloads?.web_bundle || '';
+  const canDesktopHotUpdate = Boolean(
+    isDesktop &&
+      window.scholarflow?.applyHotUpdate &&
+      hotBundleUrl &&
+      (!minShellVersion || !shellVersion || compareVersions(shellVersion, minShellVersion) >= 0)
+  );
 
   // 按当前终端自动匹配最精准的阿里云高速直链安装包
   const resolveTargetUrl = (): string => {
     if (nativePlat === 'android') {
       return platformDownloads?.android || `${DEFAULT_CLOUD_API_BASE}/api/app/download/android`;
     }
-    if (isElectronEnv()) {
+    if (isDesktop) {
       if (isWin) return platformDownloads?.win || `${DEFAULT_CLOUD_API_BASE}/api/app/download/win`;
       if (isMac) return platformDownloads?.mac || `${DEFAULT_CLOUD_API_BASE}/api/app/download/mac`;
     }
     return downloadUrl || `${DEFAULT_CLOUD_API_BASE}/api/app/download/auto`;
   };
 
-  const handleAction = () => {
+  const handleFullDownload = () => {
+    window.open(resolveTargetUrl(), '_blank', 'noopener,noreferrer');
+    onClose();
+  };
+
+  const handleAction = async () => {
     setErrorMsg(null);
 
     // 1. Web / PWA：直接刷新加载最新前端
@@ -88,9 +123,22 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       return;
     }
 
+    // 2. Mac / Windows 桌面端（v0.23+）：优先执行 ~160KB 一秒极速热更新！
+    if (canDesktopHotUpdate && window.scholarflow?.applyHotUpdate) {
+      setDownloading(true);
+      setProgressPct(5);
+      setStatusMsg('正在拉取轻量前端更新包（约 160 KB）...');
+      const res = await window.scholarflow.applyHotUpdate(hotBundleUrl, latestVersion);
+      if (!res.ok) {
+        setDownloading(false);
+        setErrorMsg(res.error || '极速热更新失败，请尝试下方完整安装包下载');
+      }
+      return;
+    }
+
     const targetUrl = resolveTargetUrl();
 
-    // 2. Android (vivo Pad 6 Pro)：应用内原生下载 + 自动拉起系统安装界面！
+    // 3. Android (vivo Pad 6 Pro)：应用内原生下载 + 自动拉起系统安装界面！
     if (nativePlat === 'android' && window.AndroidUpdater?.downloadAndInstall) {
       setDownloading(true);
       setProgressPct(2);
@@ -99,9 +147,8 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       return;
     }
 
-    // 3. Mac / Windows / 旧壳回退：直连阿里云高速下载安装包
-    window.open(targetUrl, '_blank', 'noopener,noreferrer');
-    onClose();
+    // 4. 需要升级底层外壳时的完整安装包下载
+    handleFullDownload();
   };
 
   return (
@@ -132,6 +179,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white font-semibold">
                   v{latestVersion}
                 </span>
+                {canDesktopHotUpdate && (
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-sans font-medium">
+                    ⚡ 极速热更
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -173,38 +225,55 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
           </div>
         )}
 
-        <div className="flex items-center gap-2.5">
-          <button
-            disabled={downloading}
-            onClick={onClose}
-            className="flex-1 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-medium disabled:opacity-50 transition-colors"
-          >
-            稍后再说
-          </button>
-          <button
-            disabled={downloading}
-            onClick={handleAction}
-            className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-sm inline-flex items-center justify-center gap-1.5 disabled:opacity-60 transition-colors"
-          >
-            {downloading ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>下载中 {progressPct}%</span>
-              </>
-            ) : isInstalledApp ? (
-              <>
-                <Download className="w-3.5 h-3.5" />
-                <span>
-                  {nativePlat === 'android' ? '立即应用内更新' : '高速下载新版'}
-                </span>
-              </>
-            ) : (
-              <>
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>立即刷新升级</span>
-              </>
-            )}
-          </button>
+        <div className="space-y-2">
+          <div className="flex items-center gap-2.5">
+            <button
+              disabled={downloading}
+              onClick={onClose}
+              className="flex-1 py-2.5 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 text-xs font-medium disabled:opacity-50 transition-colors"
+            >
+              稍后再说
+            </button>
+            <button
+              disabled={downloading}
+              onClick={handleAction}
+              className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-sm inline-flex items-center justify-center gap-1.5 disabled:opacity-60 transition-colors"
+            >
+              {downloading ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>更新中 {progressPct}%</span>
+                </>
+              ) : canDesktopHotUpdate ? (
+                <>
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>极速热更新（约 160 KB）</span>
+                </>
+              ) : isInstalledApp ? (
+                <>
+                  <Download className="w-3.5 h-3.5" />
+                  <span>
+                    {nativePlat === 'android' ? '立即应用内更新' : '下载完整安装包'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>立即刷新升级</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {canDesktopHotUpdate && !downloading && (
+            <button
+              type="button"
+              onClick={handleFullDownload}
+              className="w-full text-center text-[11px] text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 transition-colors py-0.5"
+            >
+              或下载完整离线安装包（~100 MB）
+            </button>
+          )}
         </div>
       </div>
     </div>

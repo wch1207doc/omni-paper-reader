@@ -133,6 +133,8 @@ DEFAULT_RUNTIME_CONFIG: Dict[str, Any] = {
     "registrationEnabled": os.getenv("REGISTRATION_ENABLED", "1") != "0",
     "maxUploadMb": max(1, int(os.getenv("MAX_UPLOAD_MB", "25") or "25")),
     "maxTranslateWorkers": max(1, min(8, int(os.getenv("MAX_TRANSLATE_WORKERS", "2") or "2"))),
+    # 桌面端（Windows / Mac）支持 160KB 极速热更新所需的最低壳版本；仅改 Electron 主进程时才调高此值
+    "minShellVersion": os.getenv("MIN_SHELL_VERSION", "0.23"),
 }
 
 
@@ -226,6 +228,7 @@ class AdminUpdateConfigReq(BaseModel):
     registrationEnabled: Optional[bool] = None
     maxUploadMb: Optional[int] = None
     maxTranslateWorkers: Optional[int] = None
+    minShellVersion: Optional[str] = None
 
 
 def _get_system_metrics() -> Dict[str, Any]:
@@ -769,6 +772,10 @@ def admin_update_config(req: AdminUpdateConfigReq) -> Dict[str, Any]:
         if req.maxTranslateWorkers < 1 or req.maxTranslateWorkers > 8:
             raise HTTPException(status_code=400, detail="PDF 并发翻译上限需在 1 ~ 8 之间")
         patch["maxTranslateWorkers"] = set_max_translate_workers(int(req.maxTranslateWorkers))
+    if req.minShellVersion is not None:
+        mv = req.minShellVersion.strip().lstrip("vV")
+        if mv and re.match(r"^\d+(\.\d+){0,3}$", mv):
+            patch["minShellVersion"] = mv
 
     updated = save_runtime_config(patch)
     return {"ok": True, "config": updated}
@@ -839,6 +846,7 @@ RELEASE_FILE_MAP = {
     "android": "omni-paper-android.apk",
     "mac": "omni-paper-mac-arm64.zip",
     "win": "omni-paper-win-x64.zip",
+    "web_bundle": "omni-paper-web-bundle.zip",
 }
 
 

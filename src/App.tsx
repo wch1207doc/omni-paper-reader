@@ -134,9 +134,11 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updatePrompt, setUpdatePrompt] = useState<{
     version: string;
+    minShellVersion?: string;
     releaseNotes?: string;
     downloadUrl?: string;
-    platformDownloads?: { android?: string; mac?: string; win?: string };
+    webBundleUrl?: string;
+    platformDownloads?: { android?: string; mac?: string; win?: string; web_bundle?: string };
   } | null>(null);
   const startupUpdateCheckedRef = useRef(false);
 
@@ -268,8 +270,10 @@ export default function App() {
             if (hasNewerVersion(sysInfo.appVersion, APP_VERSION)) {
               setUpdatePrompt({
                 version: sysInfo.appVersion,
+                minShellVersion: sysInfo.minShellVersion,
                 releaseNotes: sysInfo.releaseNotes,
                 downloadUrl: sysInfo.downloadUrl,
+                webBundleUrl: sysInfo.webBundleUrl,
                 platformDownloads: sysInfo.platformDownloads,
               });
             }
@@ -383,8 +387,10 @@ export default function App() {
       if (hasNewerVersion(info.version, APP_VERSION)) {
         setUpdatePrompt({
           version: info.version,
+          minShellVersion: info.minShellVersion,
           releaseNotes: info.releaseNotes,
           downloadUrl: info.downloadUrl,
+          webBundleUrl: info.webBundleUrl,
           platformDownloads: info.platformDownloads,
         });
       } else {
@@ -1646,12 +1652,15 @@ export default function App() {
         libraryCount={tasks.length}
       />
 
-      {/* 发现新版本弹窗（仅在远端版本号高于当前客户端版本时触发） */}
+      {/* 发现新版本弹窗（桌面端支持 ~160KB 极速热更新，安卓支持应用内进度条自动安装） */}
       {updatePrompt && (
         <UpdateModal
           latestVersion={updatePrompt.version}
+          minShellVersion={updatePrompt.minShellVersion}
           releaseNotes={updatePrompt.releaseNotes}
           downloadUrl={updatePrompt.downloadUrl}
+          webBundleUrl={updatePrompt.webBundleUrl}
+          platformDownloads={updatePrompt.platformDownloads}
           onClose={() => setUpdatePrompt(null)}
         />
       )}

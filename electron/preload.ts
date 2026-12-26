@@ -44,6 +44,20 @@ const scholarflowApi = {
     ipcRenderer.on('app:requestRefresh', listener);
     return () => ipcRenderer.removeListener('app:requestRefresh', listener);
   },
+  getShellVersion: (): Promise<string> => ipcRenderer.invoke('app:getShellVersion'),
+  applyHotUpdate: (
+    bundleUrl: string,
+    targetVersion: string
+  ): Promise<{ ok: boolean; version?: string; sizeKb?: number; error?: string }> =>
+    ipcRenderer.invoke('app:applyHotUpdate', bundleUrl, targetVersion),
+  onHotUpdateProgress: (callback: (payload: { pct: number; status: string }) => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: { pct: number; status: string }
+    ) => callback(payload);
+    ipcRenderer.on('app:hotUpdateProgress', listener);
+    return () => ipcRenderer.removeListener('app:hotUpdateProgress', listener);
+  },
   exportPdfDialog: (sourcePath: string, defaultFileName: string): Promise<ExportPdfResult> =>
     ipcRenderer.invoke('dialog:exportPdf', sourcePath, defaultFileName),
   exportMarkdownDialog: (content: string, defaultFileName: string): Promise<ExportPdfResult> =>

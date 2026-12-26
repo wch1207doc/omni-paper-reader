@@ -255,12 +255,15 @@ def system_info(request: Request) -> Dict[str, Any]:
     # 反代下统一优先用 https 协议构造下载直链
     if request.headers.get("x-forwarded-proto") == "https" and base_origin.startswith("http://"):
         base_origin = "https://" + base_origin[len("http://"):]
+    plat_downloads = get_available_platform_downloads(base_origin)
     return {
         "mode": "local" if LOCAL_SINGLE_USER else "cloud",
-        "appVersion": cfg.get("appVersion", "0.2"),
+        "appVersion": cfg.get("appVersion", "0.23"),
+        "minShellVersion": cfg.get("minShellVersion", "0.23"),
         "releaseNotes": cfg.get("releaseNotes", ""),
         "downloadUrl": cfg.get("downloadUrl", f"{base_origin}/api/app/download/auto"),
-        "platformDownloads": get_available_platform_downloads(base_origin),
+        "webBundleUrl": plat_downloads.get("web_bundle", ""),
+        "platformDownloads": plat_downloads,
         "requireAuth": not LOCAL_SINGLE_USER,
         "registrationEnabled": bool(cfg.get("registrationEnabled", True)),
         "maxUploadMb": int(cfg.get("maxUploadMb", MAX_UPLOAD_MB)),
@@ -276,11 +279,14 @@ def get_app_version(request: Request) -> Dict[str, Any]:
     base_origin = str(request.base_url).rstrip("/")
     if request.headers.get("x-forwarded-proto") == "https" and base_origin.startswith("http://"):
         base_origin = "https://" + base_origin[len("http://"):]
+    plat_downloads = get_available_platform_downloads(base_origin)
     return {
-        "version": cfg.get("appVersion", "0.2"),
+        "version": cfg.get("appVersion", "0.23"),
+        "minShellVersion": cfg.get("minShellVersion", "0.23"),
         "releaseNotes": cfg.get("releaseNotes", ""),
         "downloadUrl": cfg.get("downloadUrl", f"{base_origin}/api/app/download/auto"),
-        "platformDownloads": get_available_platform_downloads(base_origin),
+        "webBundleUrl": plat_downloads.get("web_bundle", ""),
+        "platformDownloads": plat_downloads,
     }
 
 
@@ -313,13 +319,16 @@ def download_release_package(platform: str, request: Request):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail=f"服务器尚未上传 {plat} 平台的安装包")
 
-    ver = get_runtime_config().get("appVersion", "0.2")
+    ver = get_runtime_config().get("appVersion", "0.23")
     if plat == "android":
         media_type = "application/vnd.android.package-archive"
         download_name = f"OmniPaperReader-v{ver}.apk"
     elif plat == "mac":
         media_type = "application/zip"
         download_name = f"OmniPaperReader-mac-v{ver}.zip"
+    elif plat == "web_bundle":
+        media_type = "application/zip"
+        download_name = f"OmniPaperReader-web-bundle-v{ver}.zip"
     else:
         media_type = "application/zip"
         download_name = f"OmniPaperReader-win-v{ver}.zip"
