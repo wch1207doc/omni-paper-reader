@@ -178,6 +178,7 @@
       </div>
       <nav>
         <button class="nav-btn active" data-tab="overview"><span>📊 实时仪表盘</span><span id="nav-online" class="badge badge-ok">0 在线</span></button>
+        <button class="nav-btn" data-tab="billing"><span>💰 阿里云余额账单</span><span id="nav-balance" class="badge badge-muted">未配置</span></button>
         <button class="nav-btn" data-tab="users"><span>👥 账号增删改查</span><span id="nav-users" class="badge badge-muted">0</span></button>
         <button class="nav-btn" data-tab="tables"><span>🗄️ 数据表增删改查</span></button>
         <button class="nav-btn" data-tab="logs"><span>📝 用户与错误日志</span><span id="nav-errors" class="badge badge-muted">0</span></button>
@@ -257,6 +258,85 @@
               <div id="online-list" style="display:flex;flex-direction:column;gap:8px;max-height:220px;overflow-y:auto;">
                 <div style="color:var(--muted);font-size:12px;">暂无在线用户</div>
               </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 1.5: 阿里云实时余额与花费统计 -->
+        <section id="tab-billing" style="display:none;">
+          <div id="billing-unconfigured" class="card" style="max-width:620px;display:none;">
+            <div style="font-weight:700;font-size:15px;margin-bottom:8px;">尚未配置阿里云账单只读 AccessKey</div>
+            <p style="font-size:12px;color:var(--muted);line-height:1.7;margin-bottom:14px;">
+              填入你刚创建的阿里云 RAM 子账号（仅需授予 <strong>AliyunBSSReadOnlyAccess</strong> 只读权限）的 AccessKey ID 与 Secret 后，即可在此实时查看阿里云账户余额、当月各产品消费（ECS / 公网流量 / 域名 / 百炼千问等）及每日花费趋势。<br />
+              密钥仅保存在你本机 Mac 的 <span class="mono">~/.omni-paper-admin.json</span>（权限 600），绝不上传到云服务器或 GitHub。
+            </p>
+            <button class="btn btn-primary" id="btn-go-aliyun-key">前往填写阿里云只读 AccessKey</button>
+          </div>
+
+          <div id="billing-content">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;gap:10px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <label style="font-size:12px;color:var(--muted);margin:0;">账期月份：</label>
+                <input type="month" id="billing-month" class="input mono" style="width:155px;padding:6px 10px;" />
+                <span id="billing-updated" style="font-size:11px;color:var(--muted);"></span>
+              </div>
+              <button class="btn btn-primary btn-sm" id="btn-refresh-billing">刷新阿里云余额与账单</button>
+            </div>
+
+            <div class="grid-4">
+              <div class="card">
+                <div class="stat-label">阿里云账户可用余额</div>
+                <div class="stat-val mono" id="ali-avail" style="color:var(--ok);">¥0.00</div>
+                <div class="stat-sub" id="ali-cash">现金余额：¥0.00</div>
+              </div>
+              <div class="card">
+                <div class="stat-label" id="ali-month-label">本月累计花费（应付）</div>
+                <div class="stat-val mono" id="ali-month-total" style="color:var(--accent);">¥0.00</div>
+                <div class="stat-sub" id="ali-prev-month">上月花费：¥0.00</div>
+              </div>
+              <div class="card">
+                <div class="stat-label">本月实付现金</div>
+                <div class="stat-val mono" id="ali-month-cash">¥0.00</div>
+                <div class="stat-sub" id="ali-month-disc">优惠/代金券抵扣：¥0.00</div>
+              </div>
+              <div class="card">
+                <div class="stat-label">信用额度 / 计费产品项</div>
+                <div class="stat-val mono" id="ali-credit">¥0.00</div>
+                <div class="stat-sub" id="ali-prod-cnt">涉及 0 项云产品账单</div>
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-bottom:16px;">
+              <div class="card">
+                <div style="font-weight:700;margin-bottom:12px;">每日花费趋势（排查流量/API 峰值）</div>
+                <div id="ali-daily-chart" style="display:flex;flex-direction:column;gap:7px;max-height:240px;overflow-y:auto;">
+                  <div style="color:var(--muted);font-size:12px;">暂无每日明细数据</div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div style="font-weight:700;margin-bottom:12px;">当月按产品消费分布</div>
+                <div id="ali-product-bars" style="display:flex;flex-direction:column;gap:9px;max-height:240px;overflow-y:auto;">
+                  <div style="color:var(--muted);font-size:12px;">暂无产品账单数据</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>云产品名称</th>
+                    <th>产品明细</th>
+                    <th>计费方式</th>
+                    <th>官网原价</th>
+                    <th>优惠/券抵扣</th>
+                    <th>应付金额</th>
+                    <th>实付现金</th>
+                  </tr>
+                </thead>
+                <tbody id="ali-products-tbody"></tbody>
+              </table>
             </div>
           </div>
         </section>
@@ -406,20 +486,38 @@
 
         <!-- Tab 5: 控制台连接密钥 -->
         <section id="tab-conn" style="display:none;">
-          <div class="card" style="max-width:580px;">
-            <div style="font-weight:700;font-size:15px;margin-bottom:6px;">阿里云控制台连接配置（仅存你本机 Mac）</div>
-            <p style="font-size:12px;color:var(--muted);margin-bottom:16px;">
-              配置保存在 <span class="mono">~/.omni-paper-admin.json</span>（权限 600），绝不会上传到 GitHub 或暴露给普通客户端。
-            </p>
-            <div class="field">
-              <label>云端服务器地址</label>
-              <input class="input mono" id="conn-input-url" placeholder="https://aipczzcc.asia" />
+          <div class="grid-2">
+            <div class="card">
+              <div style="font-weight:700;font-size:15px;margin-bottom:6px;">云服务器管理连接配置（仅存本机 Mac）</div>
+              <p style="font-size:12px;color:var(--muted);margin-bottom:16px;">
+                配置保存在 <span class="mono">~/.omni-paper-admin.json</span>（权限 600），绝不会上传到 GitHub 或暴露给普通客户端。
+              </p>
+              <div class="field">
+                <label>云端服务器地址</label>
+                <input class="input mono" id="conn-input-url" placeholder="https://aipczzcc.asia" />
+              </div>
+              <div class="field">
+                <label>管理员密钥（ADMIN_SECRET_TOKEN）</label>
+                <input class="input mono" type="password" id="conn-input-token" placeholder="输入服务器管理员密钥" />
+              </div>
+              <button class="btn btn-primary" id="btn-save-conn">保存并重新连接</button>
             </div>
-            <div class="field">
-              <label>管理员密钥（ADMIN_SECRET_TOKEN）</label>
-              <input class="input mono" type="password" id="conn-input-token" placeholder="输入服务器管理员密钥" />
+
+            <div class="card">
+              <div style="font-weight:700;font-size:15px;margin-bottom:6px;">💰 阿里云账单只读 RAM AccessKey（仅存本机 Mac）</div>
+              <p style="font-size:12px;color:var(--muted);margin-bottom:16px;">
+                强烈建议仅授予 RAM 子账号 <strong style="color:var(--text);">AliyunBSSReadOnlyAccess</strong>（费用中心只读权限）。请求由本机直连阿里云，密钥绝不经过云服务器。
+              </p>
+              <div class="field">
+                <label>AccessKey ID</label>
+                <input class="input mono" id="ali-input-ak" placeholder="LTAI5t..." />
+              </div>
+              <div class="field">
+                <label>AccessKey Secret</label>
+                <input class="input mono" type="password" id="ali-input-sk" placeholder="输入 RAM 子账号 AccessKey Secret" />
+              </div>
+              <button class="btn btn-primary" id="btn-save-aliyun">保存并查询阿里云余额</button>
             </div>
-            <button class="btn btn-primary" id="btn-save-conn">保存并重新连接</button>
           </div>
         </section>
       </div>
@@ -939,9 +1037,115 @@
       await Promise.all([loadLogs(), loadOverview()]);
     });
 
+    // ==================== 阿里云实时余额与花费账单 ====================
+    function getDefaultMonthStr() {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    }
+
+    async function loadAliyunBilling(silent = false) {
+      const monthInput = $('billing-month');
+      if (!monthInput.value) monthInput.value = getDefaultMonthStr();
+      const cycle = monthInput.value;
+
+      const res = await window.adminBridge.fetchAliyunBilling(cycle);
+      if (!res.ok) {
+        $('nav-balance').textContent = '查询失败';
+        if (!silent) toast(res.error || '查询阿里云账单失败');
+        return;
+      }
+      const d = res.data;
+      if (!d || !d.configured) {
+        $('billing-unconfigured').style.display = 'block';
+        $('billing-content').style.display = 'none';
+        $('nav-balance').textContent = '未配置';
+        $('nav-balance').className = 'badge badge-muted';
+        return;
+      }
+
+      $('billing-unconfigured').style.display = 'none';
+      $('billing-content').style.display = 'block';
+      const sym = d.balance.currency === 'USD' ? '$' : '¥';
+      $('nav-balance').textContent = `${sym}${d.balance.availableAmount.toFixed(2)}`;
+      $('nav-balance').className = 'badge badge-ok';
+
+      $('billing-updated').textContent = `更新于 ${d.updatedAt}`;
+      $('ali-avail').textContent = `${sym}${d.balance.availableAmount.toFixed(2)}`;
+      $('ali-cash').textContent = `现金余额：${sym}${d.balance.availableCashAmount.toFixed(2)}`;
+      $('ali-month-label').textContent = `${d.billingCycle} 累计花费（应付）`;
+      $('ali-month-total').textContent = `${sym}${d.monthSummary.pretaxAmount.toFixed(2)}`;
+      $('ali-prev-month').textContent = `上月 (${d.prevBillingCycle})：${sym}${d.monthSummary.prevMonthPretax.toFixed(2)}`;
+      $('ali-month-cash').textContent = `${sym}${d.monthSummary.cashAmount.toFixed(2)}`;
+      $('ali-month-disc').textContent = `优惠/代金券抵扣：${sym}${d.monthSummary.discountAmount.toFixed(2)}`;
+      $('ali-credit').textContent = `${sym}${d.balance.creditAmount.toFixed(2)}`;
+      $('ali-prod-cnt').textContent = `涉及 ${d.monthSummary.itemCount} 项云产品账单`;
+
+      // 每日花费趋势条
+      const dailyEl = $('ali-daily-chart');
+      if (!d.dailyStats || d.dailyStats.length === 0) {
+        dailyEl.innerHTML = '<div style="color:var(--muted);font-size:12px;">该账期暂无每日按量明细（若仅有包年包月账单请看右侧产品汇总）</div>';
+      } else {
+        const maxDay = Math.max(0.01, ...d.dailyStats.map((x) => x.amount));
+        dailyEl.innerHTML = [...d.dailyStats].reverse().map((item) => {
+          const pct = Math.max(2, Math.round((item.amount / maxDay) * 100));
+          return `
+            <div>
+              <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px;">
+                <span class="mono" style="color:var(--muted);">${esc(item.date)}</span>
+                <strong class="mono">${sym}${item.amount.toFixed(2)}</strong>
+              </div>
+              <div class="meter" style="margin-top:0;"><div class="meter-fill" style="width:${pct}%"></div></div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      // 产品分布条
+      const prodBarsEl = $('ali-product-bars');
+      if (!d.products || d.products.length === 0) {
+        prodBarsEl.innerHTML = '<div style="color:var(--muted);font-size:12px;">该月暂无消费记录</div>';
+      } else {
+        const maxP = Math.max(0.01, ...d.products.map((x) => x.pretaxAmount));
+        prodBarsEl.innerHTML = d.products.slice(0, 8).map((p) => {
+          const pct = Math.max(3, Math.round((p.pretaxAmount / maxP) * 100));
+          return `
+            <div>
+              <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;gap:8px;">
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.productDetail)} <span style="color:var(--muted);font-size:11px;">(${esc(p.subscriptionType)})</span></span>
+                <strong class="mono">${sym}${p.pretaxAmount.toFixed(2)}</strong>
+              </div>
+              <div class="meter" style="margin-top:0;"><div class="meter-fill" style="width:${pct}%;background:#0ea5e9;"></div></div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      // 完整明细表
+      $('ali-products-tbody').innerHTML = (!d.products || d.products.length === 0)
+        ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">该月暂无云产品消费明细</td></tr>'
+        : d.products.map((p) => `
+            <tr>
+              <td><strong>${esc(p.productName)}</strong></td>
+              <td>${esc(p.productDetail)}</td>
+              <td><span class="badge badge-muted">${esc(p.subscriptionType)}</span></td>
+              <td class="mono">${sym}${p.pretaxGross.toFixed(2)}</td>
+              <td class="mono" style="color:var(--ok);">-${sym}${p.discount.toFixed(2)}</td>
+              <td class="mono" style="font-weight:700;">${sym}${p.pretaxAmount.toFixed(2)}</td>
+              <td class="mono">${sym}${p.cashAmount.toFixed(2)}</td>
+            </tr>
+          `).join('');
+    }
+
+    $('billing-month').addEventListener('change', () => loadAliyunBilling(false));
+    $('btn-refresh-billing').addEventListener('click', () => loadAliyunBilling(false));
+    $('btn-go-aliyun-key').addEventListener('click', () => {
+      document.querySelector('.nav-btn[data-tab="conn"]')?.click();
+    });
+
     // ==================== 导航与刷新 ====================
     const TITLES = {
       overview: '实时仪表盘',
+      billing: '阿里云余额与花费统计',
       users: '账号增删改查',
       tables: '数据表增删改查',
       logs: '用户与错误日志',
@@ -950,6 +1154,10 @@
     };
 
     async function refreshActiveTab(silent = false) {
+      if (state.tab === 'billing') {
+        await loadAliyunBilling(silent);
+        return;
+      }
       if (!state.adminToken) {
         $('conn-dot').className = 'status-dot err';
         $('conn-text').textContent = '请先填密钥';
@@ -1026,6 +1234,17 @@
       await refreshActiveTab(false);
     });
 
+    $('btn-save-aliyun').addEventListener('click', async () => {
+      const ak = $('ali-input-ak').value.trim();
+      const sk = $('ali-input-sk').value.trim();
+      await window.adminBridge.saveConfig({
+        aliyunAccessKeyId: ak,
+        aliyunAccessKeySecret: sk,
+      });
+      toast('阿里云只读密钥已安全保存至本机 Mac，正在拉取实时余额...');
+      document.querySelector('.nav-btn[data-tab="billing"]')?.click();
+    });
+
     (async () => {
       const cfg = await window.adminBridge.loadConfig();
       state.serverUrl = cfg.serverUrl || 'https://aipczzcc.asia';
@@ -1033,7 +1252,14 @@
       $('conn-url').textContent = state.serverUrl;
       $('conn-input-url').value = state.serverUrl;
       $('conn-input-token').value = state.adminToken;
+      $('ali-input-ak').value = cfg.aliyunAccessKeyId || '';
+      $('ali-input-sk').value = cfg.aliyunAccessKeySecret || '';
+      $('billing-month').value = getDefaultMonthStr();
       await refreshActiveTab(false);
+      // 若已配置阿里云只读密钥，启动时顺手刷新侧边栏余额徽标
+      if (cfg.aliyunAccessKeyId && cfg.aliyunAccessKeySecret) {
+        loadAliyunBilling(true).catch(() => {});
+      }
       setInterval(() => {
         if ($('auto-refresh').checked && state.tab === 'overview') {
           refreshActiveTab(true);
